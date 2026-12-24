@@ -48,13 +48,16 @@
 ### 1.4 `FvmNativeSupport/` 与 `tools/`
 
 - **`FvmNativeSupport/`**：Windows 原生扩展动态库源码工程（Visual Studio `.slnx/.vcxproj`），核心文件 `archive_extractor.{h,cpp}`（基于 7-Zip 子模块解压实验室工坊压缩包）、`file_system.h`、`mouse_limit.h`、`entry.h`、`Typedef.h`、`json.hpp`、`test.cpp`，构建产物即 `datafiles/native/FvmNativeSupport.dll` 与 `7z.dll`。上游通过 GML 扩展 `WindowsNative` / `NativeUtil`（`native_folder_exists`、`native_unzip_map_file` 等）调用。
-- **`tools/`（5 个脚本，合计 780 行）**：
+- **`tools/`（上游 8 个辅助脚本，合计 1,350 行；另含 `tools/port_pipeline/` 鸿蒙离线管线 4 个脚本 2,102 行）**：
 
 | 文件 | 行数 | 作用 |
 | :--- | ---: | :--- |
-| `tools/build.bat` | 354 | 一键构建：先跑 `gen_level_hashes.py` 与 `gen_sprite_trim.py`，清理产物，再调用 Igor + YYC（或 `-vm`） | 
+| `tools/build.bat` | 410 | 上游 Windows 一键构建：运行数据表生成脚本、清理产物、调用 Igor + YYC（或 `-vm`） |
+| `tools/check_included_files.py` | 116 | 核查 `.yyp` `IncludedFiles` 与 `datafiles/` 磁盘文件的一致性 |
 | `tools/enable_bc7.py` | 68 | 批量修改精灵/纹理组 BC7 压缩设置（Windows 纹理编码相关） |
+| `tools/enemy_mask_to_rect.py` | 228 | 规范化敌人精灵碰撞掩码矩形 |
 | `tools/fill_cucur_pyramid_hard.py` | 102 | 补齐 `cucur_pyramid_hard` 关卡数据 |
+| `tools/gen_card_unlock_table.py` | 170 | 生成 `scripts/card_unlock_table/card_unlock_table.gml` 卡片解锁途径表 |
 | `tools/gen_level_hashes.py` | 149 | 生成 `scripts/level_hashes/level_hashes.gml`；算法与 `scripts/level_integrity/level_integrity.gml` 及 C++ `LevelIntegrity.h` 逐位一致 |
 | `tools/gen_sprite_trim.py` | 107 | 读取 `enemy_init.gml` 与各 `.yy` 的 Keyframes 顺序，量取第 0 帧 alpha 包围盒生成 `scripts/sprite_trim_get/sprite_trim_get.gml` |
 
@@ -123,7 +126,7 @@
 - **铲除顺序**：上游 `global.shovel_order = ["normal","shield","shield_outer","lilypad","coffee"]`（`objects/obj_battle/Create_0.gml:92-93`）；C++ `BattleWorld::ShovelCell` 固定从最高层向最低层 `3 → 0`（Floating→Overlay→Main→Base）尝试，铲除首个 `canShovelRemove=true` 的卡（主角 `canShovelRemove=false`，且 `FvmGameApp::TryExecutePlantOrShovel` 对含主角格直接拒绝并提示）。
 - **啃食/索敌顺序**：上游 `global.eat_order = ["shield","shield_outer","normal","lilypad"]`（`objects/obj_battle/Create_0.gml:94-95`）；C++ `EnemyBase::OnStep` 的 `findTarget`（`EntityBase.cpp:209-227`）先跳过 `Floating`；普通鼠（`!giantType`）跳过 `shapeFeature=="dwarf"`（地刺/鼠夹/鱼刺等），仅 `giantType` 啃食；再按“前方最近（`c->x > best->x`）”，同 x 按 `c->layer > best->layer` 取高层；`FindFrontmostCardInCell`（`BattleWorld.cpp`）按 `Overlay(2)→Main(1)→Base(0)` 查找。
 - **放置规则**（`BattleWorld::CanPlaceCard(cardId,col,row,shape=0)`，`BattleWorld.h:93`）：`Void` 不可放；`Floating` 无地形限制（即使 `Blocked` 也可，只需 Floating 空）；非 Floating 的 `Blocked` 拒绝；格内 Main 为 `"player"` 时禁止非 Floating 覆盖；`Base` 仅水面且 Base 空；`Main` 需 Main 空（`upgrade` 可替换同层 `target_card`），水面要求 `isWaterOnly || isAmphi || (!isDwarf && 有 Base)`，陆地禁止 `isWaterOnly`；`Overlay` 需 Overlay 空，水面需有 Base；`Floating` 需 Floating 空。
-- **叠种/动态加价/技能/休眠**：`UpstreamCardMeta.h` 提供 10 项 `plus_card_map`、7 项白昼休眠阈值、84×9 技能与 213 形态 `featureType/targetCard`；`BattleWorld::GetEffectiveSlotCost`（`BattleWorld.cpp:437`）对 `shape < plusShapeThreshold` 的存活卡累计 +50；`SpawnCardDirect` 对 `featureType=="upgrade"` 调用旧卡 `OnDestroy` 并替换同层卡（不计 `cardLoss`，保留 Base/Overlay）；`skill` 按 `ComputeSkillRatio(skill)` **仅一次**缩放（`InitializeLevel` `:95-124` 归一化 `maxCooldown`，`PlaceCardFromSlot` 不再二次乘）；白昼关卡中 `shape < nocturnalWakeShape` 的卡在 `OnCreate` 后自动 `Sleep`，`CoffeeGroundsCard` 0/1/2 转按同格/3x3/全屏唤醒且不解除 `frozenTimer`。
+- **叠种/动态加价/技能/休眠**：`UpstreamCardMeta.h` 提供 10 项 `plus_card_map`、7 项白昼休眠阈值、86×9 技能与 219 形态 `featureType/targetCard`；`BattleWorld::GetEffectiveSlotCost`（`BattleWorld.cpp:437`）对 `shape < plusShapeThreshold` 的存活卡累计 +50；`SpawnCardDirect` 对 `featureType=="upgrade"` 调用旧卡 `OnDestroy` 并替换同层卡（不计 `cardLoss`，保留 Base/Overlay）；`skill` 按 `ComputeSkillRatio(skill)` **仅一次**缩放（`InitializeLevel` `:95-124` 归一化 `maxCooldown`，`PlaceCardFromSlot` 不再二次乘）；白昼关卡中 `shape < nocturnalWakeShape` 的卡在 `OnCreate` 后自动 `Sleep`，`CoffeeGroundsCard` 0/1/2 转按同格/3x3/全屏唤醒且不解除 `frozenTimer`。
 
 ### 2.4 伤害类型与护甲结算完整矩阵
 
@@ -171,10 +174,10 @@
 ### 2.6 Stage 1/2/3/4/5 关键机制移植补充（Stage 5B 实装）
 
 #### 2.6.1 `UpstreamCardMeta.h`（86 卡 / 219 形态 / 10 加费 / 7 夜行 / 86×9 技能）
-- 纯头文件静态只读表，零异常，仅由 `DataCatalog.cpp:149` 包含调用 `ApplyUpstreamCardMeta(def)`（公开包装 `UpstreamCardMeta.h:507`，内部表 `:477`），保留既有 `cardSlotSprite` 与 `attackType`。
+- 纯头文件静态只读表，零异常，仅由 `DataCatalog.cpp:149` 包含调用 `ApplyUpstreamCardMeta(def)`（公开包装 `UpstreamCardMeta.h:517`，内部表 `:487`），保留既有 `cardSlotSprite` 与 `attackType`。
 - `kCards[86]`（`:46`）：每卡 `plantType` → `CardLayer`：`lilypad→Base`（`wooden_plate` 3 形态）、`shield_outer→Overlay`（`melon_shield` 3 形态）、`coffee→Floating`（`wooden_cork/coffee_grounds/cotton_candy/ice_cream/soda_bubble/sea_salt`）、其余 `Main`；并携带 `plusShapeThreshold`（10 卡：`large_fire=2`、`takoyaki=2`、其余 8 卡=1）与 `nocturnalWakeShape`（7 卡：`coffee_cup/coffee_pot/oden_pot=1`、`rotating_coffee_pot/ice_bucket_bomb/kettle_bomb=2`、`water_tea_cup=99`）。
-- `kShapes[219]`（`:133`）：`(cardId, shape) → {plantType, featureType, targetCard}`，覆盖 `plant_type/feature_type/target_card`（`upgrade=11`、`water=5`、`amphi=10`、`dwarf=9` 等）。
-- `kSkills[86]`（`:349`）：按上游 `skill_init.gml` 精确求值 9 档 `std::array<float,9>`（如 `1.3*60=78.0f`），`CardDef::ComputeSkillRatio`（`GameDataTypes.h:42-45`）以 Lv.0 为基准缩放；`flame_produce` 直接取档位值（`small_fire` 25→48）。
+- `kShapes[219]`（`:135`）：`(cardId, shape) → {plantType, featureType, targetCard}`，覆盖 `plant_type/feature_type/target_card`（`upgrade=11`、`water=5`、`amphi=10`、`dwarf=9` 等）。
+- `kSkills[86]`（`:357`）：按上游 `skill_init.gml` 精确求值 9 档 `std::array<float,9>`（如 `1.3*60=78.0f`），`CardDef::ComputeSkillRatio`（`GameDataTypes.h:42-45`）以 Lv.0 为基准缩放；`flame_produce` 直接取档位值（`small_fire` 25→48）。
 
 #### 2.6.2 `RowGuard` 行守卫状态机（`obj_cat`）
 - `RowGuardState{Idle=0,Awake=1,Attack=2}`、`RowGuard` 结构位于 `BattleWorld.h:47-66`；接口 `EnableRowGuards`（`:100`）、`SpawnExtraRowGuard`（`:101`）、`GetRowGuards`（`:102`）、`GetCatLossCount`（`:103`）、`GetCardLossCount`（`:105`）、`AddCardLoss`（`:106`）、`DestroyCardsInCellByEnemy`（`:107`）、`ForceDefeat`（`:108`）、`GetTimeFeature`（`:109`）、`GetRemainingTimeFrames`（`:110`）、`SetDifficultyHpRatio`（`:111`）、`SetCellTerrain`（`:112`）。
@@ -256,8 +259,8 @@
 
 | 实体类别 | 上游注册/数据入口 | 上游对象/资源定位 | C++ 运行时入口 |
 | :--- | :--- | :--- | :--- |
-| 卡牌 | `scripts/cards_init/cards_init.gml`（`register_plant_lite(id, shapes)`，含 `hp/cost/atk/range/cooldown/cycle`）；`scripts/slots_init/slots_init.gml`（`register_card(id, obj, [{shape,sprite,cost,cooldown,plant_type,feature_type,target_card}])`） | `objects/obj_<card_id>/`（84 个卡全部存在同名对象目录）；精灵 `sprites/spr_<card_id>*` | `DataCatalog::LoadCards`（JSON `cards.json`）→ `BehaviorRegistry::CreateCard(id)`；精灵解析 `FvmGameApp::CardSpriteName`（`FvmGameApp.cpp:416-444`）+ `kCardShapeSpriteOverrides` 74 条覆盖表（`:82-157`） |
-| 子弹 | 各卡对象 `Step_0.gml`/`Create_0.gml` 中 `instance_create_depth(..., obj_<x>_bullet)` | `objects/obj_<bullet_name>/`（如 `obj_xiaolongbao_bullet`、`obj_icelongbao_bullet`、`obj_coffeecup_bullet`、`obj_coffeepot_bullet`、`obj_sausage_bullet`、`obj_king_long_bao` 技能弹等；共 608 对象中大量为弹体/特效） | `BehaviorRegistry::CreateBullet(<bulletId>)`；C++ 内部 ID 见 3.2.2（与前缀分类），由卡牌 `OnAttack` 调用 `BattleWorld::SpawnBullet` |
+| 卡牌 | `scripts/cards_init/cards_init.gml`（`register_plant_lite(id, shapes)`，含 `hp/cost/atk/range/cooldown/cycle`）；`scripts/slots_init/slots_init.gml`（`register_card(id, obj, [{shape,sprite,cost,cooldown,plant_type,feature_type,target_card}])`） | `objects/obj_<card_id>/`（86 张卡全部存在同名对象目录）；精灵 `sprites/spr_<card_id>*` | `DataCatalog::LoadCards`（JSON `cards.json`）→ `BehaviorRegistry::CreateCard(id)`；精灵解析 `FvmGameApp::CardSpriteName`（`FvmGameApp.cpp:416-444`）+ `kCardShapeSpriteOverrides` 74 条覆盖表（`:82-157`） |
+| 子弹 | 各卡对象 `Step_0.gml`/`Create_0.gml` 中 `instance_create_depth(..., obj_<x>_bullet)` | `objects/obj_<bullet_name>/`（如 `obj_xiaolongbao_bullet`、`obj_icelongbao_bullet`、`obj_coffeecup_bullet`、`obj_coffeepot_bullet`、`obj_sausage_bullet`、`obj_king_long_bao` 技能弹等；共 636 对象中大量为弹体/特效） | `BehaviorRegistry::CreateBullet(<bulletId>)`；C++ 内部 ID 见 3.2.2（与前缀分类），由卡牌 `OnAttack` 调用 `BattleWorld::SpawnBullet` |
 | 敌人/BOSS | `scripts/enemy_init/enemy_init.gml`（172 条 `register_enemy`，每条含 `_obj`）；`scripts/boss_init/boss_init.gml`（43 条 `register_boss`） | `objects/obj_<enemy_id>/`；BOSS 还包含多部件对象（如 `obj_mouse_train_2_head/body/bullet`、`obj_pharaoh_coffin/scarab/hole`、`obj_pink_paul_tentacle`、`obj_war_god_duck/gear/wood/soldier`、`obj_thor_head/body`） | `DataCatalog::LoadEnemies/LoadBosses` → `BehaviorRegistry::CreateEnemy(id)`；`SpawnEnemy` 在 `BattleWorld.cpp:289-321` |
 | 地图机关 | `scripts/map_object_init/map_object_init.gml` 仅注册 4 种（`obstacle`/`wind_tunnel`/`lava`/`seawater`）；其余由 `objects/obj_event_manager/Step_0.gml`（1,258 行）按章节/关卡名动态生成 | `obj_lava`、`obj_obstacle`、`obj_wind_tunnel`、`obj_mouse_hole`、`obj_platform`、`obj_fog`、`obj_seawater`、`obj_desert_sandstorm(_controller)`、`obj_desert_tornado`、`obj_ladder`、`obj_face_cookie` | `RegisterAllMapObjects()` + `MapHazardSystem::ResetForLevel/Step/Render` |
 | 养成/图鉴/商店/任务/食神谱 | `weapons_init/weapons_init.gml`、`attire_init/attire_init.gml`、`cookbook_init/cookbook_init.gml`、`craft_rule_init/craft_rule_init.gml`、`shop_init/shop_init.gml`、`task_init/task_init.gml`、`info_island_init/info_island_init.gml`、`enemy_info_island_init/enemy_info_island_init.gml`、`levels_init/levels_init.gml` | 对应 `.yy` 表与 `objects/obj_package_bg`、`obj_shop_bg`、`obj_craft_bg`、`obj_cookbook_bg`、`obj_task_bg`、`obj_info_island_bg`、`obj_laboratory_*` 等界面对象 | `ProgressionSystem::LoadAll` + `TownPanelsUI` 8 类面板 + `FvmGameApp` 底部 Dock/模态 |
@@ -278,9 +281,13 @@
 
 `oden_pot`, `cotton_candy`, `dragon_fruit`, `durian`, `pineapple_explosive_bread`, `ice_cream`, `lightning_baguette`, `bull_firework`, `magic_chicken`, `xinjiang_fried_noodles`, `king_long_bao`, `king_triple_long_bao`, `chili_powder`, `tang_hu_lu`, `beef_hotpot`, `spicy_pot`, `pan_fried_bun`, `coal_starfish`, `curry_lobster_cannon`, `soda_bubble`, `horseshoe_crab_bread`, `sugar_ball_pult`, `pizza_oven`, `fruit_tart`, `rabbit_lantern`, `delicacy_firework`, `sugar_roxburghii`, `nut_frier`, `roast_lizard_pult`, `cactus_sashimi`, `parsnip_salad`
 
-合计：21 + 32 + 31 + 2（雪地 `sea_salt`/`ice_cream_pult`）= **86 张**。与 `rawfile/data/cards.json` 的 86 卡（219 形态）严格一一对应；`DataCatalog` 加载后全部 86 卡注册于 `BehaviorRegistry`（`Phase4FullContentParity` 逐一断言，无白名单）。
+**`game/cards/snow/SnowCards.cpp`（2 张；`FVM_REGISTER_CARD` `:446-447` + `RegisterSnowCardsAndBullets()` `:449-457`）**：
 
-#### 3.2.2 注册子弹（55 个）
+`sea_salt`, `ice_cream_pult`
+
+合计：21 + 32 + 31 + 2 = **86 张**。与 `rawfile/data/cards.json` 的 86 卡（219 形态）严格一一对应；`DataCatalog` 加载后全部 86 卡注册于 `BehaviorRegistry`（`Phase4FullContentParity` / `Stage7Snowy4399And120HzParity` 逐一断言，无白名单）。
+
+#### 3.2.2 注册子弹（56 类卡牌弹体）
 
 **`DeliciousCards.cpp`（6 个；`reg.RegisterBullet` `:509-526`）**：
 
@@ -294,7 +301,11 @@
 
 `p4b_bullet_oden_horiz`, `p4b_bullet_oden_vert`, `p4b_bullet_oden_cross`, `p4b_bullet_dragon_burn`, `p4b_bullet_lantern_burn`, `p4b_bullet_durian_spike`, `p4b_bullet_bull_charge`, `p4b_bullet_king_bun`, `p4b_bullet_king_ice_bun`, `p4b_bullet_king_bun_vert`, `p4b_bullet_king_ice_bun_vert`, `p4b_bullet_tanghulu`, `p4b_bullet_beef_hotpot`, `p4b_bullet_spicy_pot`, `p4b_bullet_pan_bun`, `p4b_bullet_pan_sizzle`, `p4b_bullet_starfish`, `p4b_bullet_curry_shell`, `p4b_bullet_sugar_ball`, `p4b_bullet_pizza`, `p4b_bullet_nut`, `p4b_bullet_lizard`, `p4b_bullet_cactus`
 
-合计：6 + 26 + 23 = **55 个注册子弹**。上游不存在与这 55 个字符串完全同名的一一映射；对应关系按“卡牌 → 上游 `objects/obj_<card>/` 内生成的 `obj_<x>_bullet`”查找，C++ 侧以 `p4a_bullet_*` / `p4b_bullet_*` 命名空间隔离。
+**`SnowCards.cpp`（1 类，双键别名；`FVM_REGISTER_BULLET` `:444-445` + `RegisterSnowCardsAndBullets()` `:451-454`）**：
+
+`obj_icecreampult_bullet`（同时注册别名 `icecreampult_bullet`；另 `SnowEnemies.cpp:2589` 注册敌方弹体 `ice_cart_mouse_bullet`）
+
+合计：6 + 26 + 23 + 1 = **56 类注册卡牌子弹**（含别名与敌方弹体共 58 个 `BehaviorRegistry` 子弹键）。上游不存在与这些内部 ID 完全同名的一一映射；对应关系按“卡牌 → 上游 `objects/obj_<card>/` 内生成的 `obj_<x>_bullet`”查找，C++ 侧以 `p4a_bullet_*` / `p4b_bullet_*` 命名空间隔离。
 
 ### 3.3 敌人与 BOSS 完整清单（172 种 = 129 常规/精英 + 43 BOSS）
 
@@ -321,27 +332,35 @@
 - **常规/精英（56）**：`special_armour_mouse`, `magician_mouse`, `ghost_mouse`, `flight_barrier_mouse`, `paratrooper_mouse`, `machine_normal_mouse`, `machine_football_fan_mouse`, `machine_iron_pan_mouse`, `machine_skateboard_mouse`, `machine_flag_mouse`, `mirror_mouse`, `trumpeter_mouse`, `soldier_mouse`, `machine_bomb_mouse`, `aircraft_carrier`, `kamikaze_glider_mouse`, `charge_spring_mouse`, `snail_mouse`, `machine_beehive_mouse`, `machine_bee`, `undersea_diver_mouse`, `iron_diver_mouse`, `clownfish_mouse`, `sardine_mouse`, `undersea_repairman_mouse`, `undersea_captain_mouse`, `undersea_panda_mouse`, `windmill_fish_mouse`, `conch_mouse`, `eel_mouse`, `oyster_mouse`, `undersea_penguin_mouse`, `undersea_can_mouse`, `undersea_submarine_1`, `undersea_submarine_2`, `swordfish_mouse`, `seahorse_mouse`, **`machine_shark_2`**（非 BOSS 普通精英，但继承 `MachineSharkBossBase`，`Phase4EnemiesB.cpp:3654`）, `explore_mouse`, `tire_mouse`, `suv_mouse`, `carpet_mouse`, `barrel_mouse`, `tribe_normal_mouse`, `skeleton_normal_mouse`, `totem_shield_mouse`, `sandboarding_mouse`, `desert_mole`, `tribal_shaman_mouse`, `trojan_horse`, `primordial_giant_mouse`, `little_monster_mouse`, `cactus_mouse`, `desert_witch_mouse`, `hot_ballon_mouse`, `javelin_giant_mouse`
 - **BOSS 注册段（19，`bosses.json` 全部登记）**：`spider_man_mouse`, `hulk_mouse`, `mouse_train_3`, `mermaid_mary`, **`machine_shark_1`**（BOSS；与 `machine_shark_2` 共同继承 `MachineSharkBossBase`，`:3649`）, `lobster_knight`, `electric_jellyfish`, `war_god`, `hercules`, `thor`, `travel_record`, `beverage_machine`, `witch_shaman_mouse`, `hermit_crab_mouse`, `medusa`, `awaken_medusa`, `tribal_chief_mouse`, `ufo_mouse`, `anubis_mouse`
 
-核对：常规/精英 = 7 + 58 + 56 + 8（雪地新鼠，另含 `snow_giant_mouse_grave`/`ice_giant_mouse_ice_spike/barrier/snow_devil` 等子实体计入 172）= **129**；BOSS = 3 + 18 + 19 + 3（`olaf_mouse/ice_giant_mouse/elsa_mouse`）= **43**；总计 **172**。其中 `Phase4EnemiesB` 的头文件注释写“56 常规 + 19 BOSS”，其 19 个 BOSS 均来自 `bosses.json`；`machine_shark_2` 属于 56 常规之一，只在类继承上共享 `MachineSharkBossBase`。上游定义位于 `scripts/enemy_init/enemy_init.gml`（172 条）与 `scripts/boss_init/boss_init.gml`（43 条），对象目录 `objects/obj_<id>/`。
+#### 3.3.4 `SnowEnemies.cpp`（11 种 = 8 常规 + 3 BOSS，另注册 9 个子实体与 1 个敌方弹体）
 
-### 3.4 8 章地图机关与环境事件
+注册：`FVM_REGISTER_ENEMY` `:2569-2588` + `RegisterSnowEnemies()` `:2591`：
+- **常规（8）**：`snow_normal_mouse`, `snow_football_fan_mouse`, `snow_balloon_mouse`, `skiing_mouse`, `ice_cart_mouse`, `snowball_mouse`, `snow_giant_mouse`, `seal_mouse`
+- **BOSS（3）**：`olaf_mouse`（50,000）, `ice_giant_mouse`（80,000）, `elsa_mouse`（100,000，全程 `TargetFeature::Air`）
+- **子实体（9，不在 `enemies.json`）**：`snow_balloon_mouse_bullet`, `snowball_mouse_ball`, `snow_giant_mouse_grave`, `ice_giant_mouse_ice_spike`, `ice_giant_mouse_ice_barrier`, `ice_giant_mouse_snow_devil`, `elsa_mouse_skill_1_bullet`, `elsa_mouse_skill_2_bullet`, `elsa_mouse_skill_3_bullet`（另注册 `ice_cart_mouse_bullet` 子弹）
 
-**C++ 11 类 `MapObjectBase`（`MapHazardSystem.cpp:256-633`，`FVM_REGISTER_MAP_OBJECT` `:623-633`）**：
+核对：常规/精英 = 7 + 58 + 56 + 8 = **129**；BOSS = 3 + 18 + 19 + 3 = **43**；`enemies.json` 总计 **172**（各章节另注册 4 + 17 + 9 = 30 个 BOSS/敌人子实体，不计入 172）。其中 `Phase4EnemiesB` 的头文件注释写“56 常规 + 19 BOSS”，其 19 个 BOSS 均来自 `bosses.json`；`machine_shark_2` 属于 56 常规之一，只在类继承上共享 `MachineSharkBossBase`。上游定义位于 `scripts/enemy_init/enemy_init.gml`（172 条）与 `scripts/boss_init/boss_init.gml`（43 条），对象目录 `objects/obj_<id>/`。
+
+### 3.4 9 章地图机关与环境事件
+
+**C++ 12 类 `MapObjectBase`（`MapHazardSystem.cpp:270-646`，`FVM_REGISTER_MAP_OBJECT` `:648-659`）**：
 
 | ID | C++ 类 | 上游对应对象/机制 |
 | :--- | :--- | :--- |
-| `lava` | `LavaMapObject`（`:256`） | `obj_lava`；`map_object_init.gml:17` 注册；`obj_event_manager` 多处熔岩矩阵与 `obj_vajra_lava` 等 |
-| `obstacle` | `ObstacleMapObject`（`:292`） | `obj_obstacle`；`map_object_init.gml:15` 注册；事件管理器按关卡放置 |
-| `wind_tunnel` | `WindTunnelMapObject`（`:352`） | `obj_wind_tunnel`；`map_object_init.gml:16` 注册 |
-| `mouse_hole` | `MouseHoleMapObject`（`:384`） | `obj_mouse_hole`；`obj_event_manager/Step_0.gml:17,27,398,408` 定时生成 |
-| `abyss` | `AbyssMapObject`（`:442`） | 浮空岛/深渊地形与坠落规则（无单一同名 `obj_abyss` 对象；由关卡地形与事件规则协作） |
-| `ice_block` | `IceBlockMapObject`（`:481`） | 冰冻/冰块地形逻辑（上游无独立 `obj_ice_block` 注册对象） |
-| `seawater` | `SeawaterMapObject`（`:554`） | `obj_seawater`；`map_object_init.gml:18` 注册 |
-| `platform` | `PlatformMapObject`（`:598`） | `obj_platform`；`obj_event_manager/Step_0.gml:634+` 浮空岛多组移动平台 |
-| `fog` | `FogMapObject`（`:608`） | `obj_fog`；`obj_event_manager/Step_0.gml:39,440` 生成，配合 `obj_oil_lamp` 开图 |
-| `sandstorm` | `SandstormMapObject`（`:613`） | `obj_desert_sandstorm_controller` / `obj_desert_sandstorm`；`objects/obj_event_manager/Step_0.gml:495` |
-| `tornado` | `TornadoMapObject`（`:618`） | `obj_desert_tornado`；`objects/obj_event_manager/Step_0.gml:481` |
+| `lava` | `LavaMapObject`（`:270`） | `obj_lava`；`map_object_init.gml:17` 注册；`obj_event_manager` 多处熔岩矩阵与 `obj_vajra_lava` 等 |
+| `obstacle` | `ObstacleMapObject`（`:306`） | `obj_obstacle`；`map_object_init.gml:15` 注册；事件管理器按关卡放置 |
+| `wind_tunnel` | `WindTunnelMapObject`（`:366`） | `obj_wind_tunnel`；`map_object_init.gml:16` 注册 |
+| `mouse_hole` | `MouseHoleMapObject`（`:398`） | `obj_mouse_hole`；`obj_event_manager/Step_0.gml:17,27,398,408` 定时生成 |
+| `abyss` | `AbyssMapObject`（`:456`） | 浮空岛/深渊地形与坠落规则（无单一同名 `obj_abyss` 对象；由关卡地形与事件规则协作） |
+| `ice_block` | `IceBlockMapObject`（`:495`） | 冰冻/冰块地形逻辑（上游无独立 `obj_ice_block` 注册对象） |
+| `seawater` | `SeawaterMapObject`（`:568`） | `obj_seawater`；`map_object_init.gml:18` 注册 |
+| `platform` | `PlatformMapObject`（`:612`） | `obj_platform`；`obj_event_manager/Step_0.gml:634+` 浮空岛多组移动平台 |
+| `fog` | `FogMapObject`（`:622`） | `obj_fog`；`obj_event_manager/Step_0.gml:39,440` 生成，配合 `obj_oil_lamp` 开图 |
+| `sandstorm` | `SandstormMapObject`（`:630`） | `obj_desert_sandstorm_controller` / `obj_desert_sandstorm`；`objects/obj_event_manager/Step_0.gml:495` |
+| `tornado` | `TornadoMapObject`（`:635`） | `obj_desert_tornado`；`objects/obj_event_manager/Step_0.gml:481` |
+| `snowstorm` | `SnowstormMapObject`（`:640`） | `scripts/snowstorm/snowstorm.gml` 与 `obj_event_manager` 5×5 暴风雪冻结 60s / 减速 120s |
 
-**章节天气/机关编排（`MapHazardSystem::ResetForLevel` `:662-1490`）**：`delicious_island`（基础水陆/机关来自关卡 JSON 的 `object` 字段，全量关卡实际只出现 `obstacle` 115 次、`lava` 28 次、`wind_tunnel` 10 次）、`tower_cake`（按 `tower_cake_7_*`…`tower_cake_35_*` 映射 1–35 层机关与天气）、`volcanic_island`（障碍/触手/岩浆喷发/夜间雾）、`floating_island`（移动平台 + 云层/天空空洞 + 气流）、`undersea_vortex`（`underseaPressureActive_`、气泡/水流/深海压力）、`volcanic_ruins`（鼠洞/岩浆喷发/雾）、`explore_camp`（营地伏击、人面曲奇、夜间雾）、`desert_trip`（沙尘暴、龙卷风）。
+**章节天气/机关编排（`MapHazardSystem::ResetForLevel` `:688-1080`）**：`delicious_island`（基础水陆/机关来自关卡 JSON 的 `object` 字段，全量关卡实际只出现 `obstacle` 115 次、`lava` 28 次、`wind_tunnel` 10 次）、`tower_cake`（按 `tower_cake_7_*`…`tower_cake_35_*` 映射 1–35 层机关与天气）、`volcanic_island`（障碍/触手/岩浆喷发/夜间雾）、`floating_island`（移动平台 + 云层/天空空洞 + 气流）、`undersea_vortex`（`underseaPressureActive_`、气泡/水流/深海压力）、`volcanic_ruins`（鼠洞/岩浆喷发/雾）、`explore_camp`（营地伏击、人面曲奇、夜间雾）、`desert_trip`（沙尘暴、龙卷风）、`thunder_snowy`（`EnableSnowstorm` 周期 5×5 暴风雪冻结/减速）。
 
 ### 3.5 养成、图鉴、商店、任务、食神谱映射
 
@@ -381,7 +400,7 @@
 
 - 实测 15 个 `tg_*.fvmpak` 共 **308 页**，其中 **108 页非 `2048×2048`**（紧致裁剪页）；`audio.fvmpak` 81 条目 / 49,784,011 字节；16 包合计 389,219,870 字节。不要用旧蓝图固定 2048 方页假设。
 
-| 纹理包 | 条目数 | 页数 | 非 2048² 页数 | 字节数 |
+| 纹理包 | 精灵数 | 页数 | 非 2048² 页数 | 字节数 |
 | :--- | ---: | ---: | ---: | ---: |
 | `tg_Default.fvmpak` | 5 | 1 | 1 | 45,253 |
 | `tg_UI.fvmpak` | 305 | 13 | 4 | 5,392,669 |
@@ -400,7 +419,7 @@
 | `tg_player.fvmpak` | 105 | 3 | 1 | 3,942,301 |
 | **15 包合计** | **2040** | **308** | **108** | **339,435,859（323.7 MiB）** |
 
-> 说明：另 `audio.fvmpak` = 81 条目 / 49,784,011 字节；16 包总字节 **389,219,870**。`FVMPAK01` 精灵条目总数 2040（`manifest.json` `sprite_to_group` 2040 映射）。
+> 说明：各 `tg_*.fvmpak` 容器内含 `1` 个 `meta.json` + `页数` 个 WebP 页条目；15 包索引精灵总数 **2,040**（`manifest.json` `sprite_to_group` 2,040 映射）。另 `audio.fvmpak` = 81 条目（1 个 `audio_manifest.json` + 80 个 OGG）/ 49,784,011 字节；16 包总字节 **389,219,870**。
 
 - **UV 读取规范**：`SpriteAtlasManager::EnsureGroupMounted` 从 `meta.json` 读取 `pages[].w/h` 存入 `AtlasPageMeta`（`SpriteAtlasManager.cpp:78-79`）；`DrawSprite` 用 `u0=x/pw, v0=y/ph, u1=(x+w)/pw, v1=(y+h)/ph`（`:293-298`），`pw/ph` 来自实际解码页尺寸（`LoadedPage.width/height`，`:285-289`）。
 - **裁剪精灵对齐公式**（`SpriteAtlasManager.cpp:291-302`）：

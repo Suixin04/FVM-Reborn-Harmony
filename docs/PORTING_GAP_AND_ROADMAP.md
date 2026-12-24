@@ -8,14 +8,14 @@
 
 ## 1. 当前真实基线（Stage 10 实测）
 
-| 维度 | Phase 2 旧蓝图（历史） | Stage 7E 当前真实基线 | 证据/锚点 |
+| 维度 | Phase 2 旧蓝图（历史） | Stage 10 当前真实基线 | 证据/锚点 |
 | :--- | :--- | :--- | :--- |
 | 演进阶段 | 记录 Phase 0–2 验收，Phase 4 待移交 | **Stage 10 收官**：Stage 1–7E 战斗/内容/4399/120Hz 全量合流；Stage 8 元数据 `3.2.0.0`、三语字符串、暖金分层图标与 `startIcon.png`；Stage 9 12 项全局排版/对齐/防溢出精修与 `CleanInk`/`DrawTextAligned`；Stage 10 同根同源 Fork 仓库晋升、管线双路径、`rebuild_assets.sh`/`sync_upstream.sh`、脱敏 `build-profile.json5` + `build-profile.local.json5` 构建护栏、根 README 与文档同步 | `test_battle_core.cpp:4031`（第 19 套件，注册 `:4695`）；`TextAtlasCache.h:42-46/96-108`；`FvmGameApp.cpp:202/327/1326/1479/3598/4409`；`OhosAppHost.cpp:138/464/600/607`；`tests/headless/CMakeLists.txt:49-54`；`scripts/build_and_deploy.sh:4-7` |
-| 卡牌/形态/技能 | 84 卡 / 213 形态数据 | **86 卡（219 形态）+ 86×9 技能**（新增 `sea_salt`、`ice_cream_pult`；`UpstreamCardMeta.h` 静态真源 86/219/86，10 加费/7 夜行） | `UpstreamCardMeta.h:131/349/391`；`SnowCards.cpp:37/450`；`DataCatalog.cpp:149`；`Stage1CoreParity` |
-| 卡牌/子弹/敌/BOSS | 84 / — / 161 / 40 | **86 卡 / 56 注册子弹 / 172 敌人（43 BOSS）** 无白名单豁免；第 9 章 8 新鼠 + 3 BOSS（`olaf_mouse`/`ice_giant_mouse`/`elsa_mouse`）+ 子实体全部可实例化 | `SnowCards.cpp:450`；`SnowEnemies.cpp:2591`；`test_battle_core.cpp:4031`；`Phase4EnemiesA.cpp:5514`；`Phase4BossesA2.cpp:4903` |
+| 卡牌/形态/技能 | 84 卡 / 213 形态数据 | **86 卡（219 形态）+ 86×9 技能**（新增 `sea_salt`、`ice_cream_pult`；`UpstreamCardMeta.h` 静态真源 86/219/86，10 加费/7 夜行） | `UpstreamCardMeta.h:46/135/357`；`SnowCards.cpp:37/449`；`DataCatalog.cpp:149`；`Stage1CoreParity` |
+| 卡牌/子弹/敌/BOSS | 84 / — / 161 / 40 | **86 卡 / 56 注册子弹 / 172 敌人（43 BOSS）** 无白名单豁免；第 9 章 8 新鼠 + 3 BOSS（`olaf_mouse`/`ice_giant_mouse`/`elsa_mouse`）+ 子实体全部可实例化 | `SnowCards.cpp:449`；`SnowEnemies.cpp:2591`；`test_battle_core.cpp:4031`；`Phase4EnemiesA.cpp:5514`；`Phase4BossesA2.cpp:4903` |
 | 地图/关卡/图鉴 | 8 地图 / 157 节点 / 300 关 | **9 地图 / 163 节点（新增 `thunder_snowy` 6 节点）/ 310 关（新增 `snow/*.json` 10 关，哈希零变动）/ 图鉴 86 卡·69 关·125 敌** | `maps.json` 163 节点；`Manifest` 15 组 / 2040 精灵 / 80 音频；`verify_assets.py` 57 项 |
 | 纹理图集与资产 | 293 页 / 108 裁剪；约 305.0 MB | **15 个 `tg_*.fvmpak`：308 页 / 108 非方页 / 339,435,859 字节**；`audio.fvmpak` 81 条目 / 49,784,011 字节；**16 包合计 389,219,870 字节**；`tg_pack_snow_mountain.fvmpak` 新增 74 精灵 / 14 页 / 19,417,629 字节 | `verify_assets.py` 实测；`FvmGameApp.cpp:896` 之后雪地预热 `pack_snow_mountain` |
-| 源码规模 | 约 4.6 万行 | C++ `.h/.cpp/.c` 72 文件 **66,237 行**；ETS 5 文件 544 行；工具 4 文件 2,089 行；测试 2 文件 4,757 行（`test_battle_core.cpp` 4,699 + CMake 58）；双 CMake 已接入 `SnowCards.cpp`/`SnowEnemies.cpp` | `entry/src/main/cpp/CMakeLists.txt:29/33`；`tests/headless/CMakeLists.txt:28/32` |
+| 源码规模 | 约 4.6 万行 | C++ `.h/.cpp/.c` 72 文件 **66,358 行**；ETS 5 文件 544 行；工具 4 文件 2,102 行；测试 2 文件 4,763 行（`test_battle_core.cpp` 4,699 + CMake 64）；鸿蒙脚本 3 文件 278 行；双 CMake 已接入 `SnowCards.cpp`/`SnowEnemies.cpp` | `entry/src/main/cpp/CMakeLists.txt:29/33`；`tests/headless/CMakeLists.txt:28/32` |
 | 宿主机单测 | “9 大类 / 318 断言 0 失败” | **19 套件 / 3810 checks / 0 failures**，退出码 0，零编译警告 | `tests/build/fvm_headless_tests` 实测 |
 | 全量资产校验 | “56 项检查 0 错误” | **57 项检查 / 0 错误 / 3 警告**，退出码 0；全仓 C++ `spr_*` 完整字面量 1248 个全部命中 manifest（16 个动态前缀/JSON key 已排除） | `verify_assets.py` 实测；全仓字面量扫描 |
 | 签名 HAP 与设备 | 仅历史记录 | `./scripts/build_and_deploy.sh build` 成功（Stage 10 构建前自动临时交换本地签名配置、结束/异常自动恢复脱敏模板）；产出 `entry-default-signed.hap`（约 405M）；**Stage 10 仅构建，未连接/部署/操作任何模拟器或设备** | 本次实测；`scripts/build_and_deploy.sh:4-7` |
@@ -68,15 +68,15 @@ CompileArkTS: passed
 
 ---
 
-## 2. 10 项差距闭环矩阵（Stage 7E 更新）
+## 2. 10 项差距闭环矩阵（Stage 10 基线）
 
 | # | 差距 | 状态 | 代码位置与单测套件 |
 | ---: | :--- | :--- | :--- |
 | 1 | 底线守卫猫/蟹、判负边界与战损统计 | **✅ 已闭环验证** | `BattleWorld.h:47-66,100-112`；`BattleWorld.cpp:493/523/542/560/984/1054/1095`；`FvmGameApp.cpp:2695/3298/4409`；`Stage1CoreParity` |
 | 2 | 战场主角、18 武器、18 宝石与真实 `usedWeaponsOrGems` | **✅ 已闭环验证** | `BattlePlayerSystem.h:23`；`BattlePlayerSystem.cpp:764/914/961/1068/1441/1644/1723`；`FvmGameApp.cpp:1326/2695/4409`；`ProgressionSystem.cpp:2173/2189`；`BattlePlayerSystem` |
-| 3 | 叠种升级（`upgrade/target_card`）、动态 `+50` 加价 | **✅ 已闭环验证** | `UpstreamCardMeta.h:133/477`；`BattleWorld.cpp:251-285/327-370/437-458`；`FvmGameApp.cpp:2695/4409`；`Stage1CoreParity` |
-| 4 | 夜行卡白昼休眠、咖啡粉 0/1/2 转唤醒且不解除冰冻 | **✅ 已闭环验证** | `GameDataTypes.h:37-45`；`BattleWorld.cpp:402-405`；`Phase4CardsA.cpp:1628-1681`；`UpstreamCardMeta.h:46/464`；`Stage1CoreParity` |
-| 5 | 美味岛 21 卡 0/1/2 转精修 + 86×9 技能等级 | **✅ 已闭环验证** | `DeliciousCards.cpp:1650`；`UpstreamCardMeta.h:349/477`；`DataCatalog.cpp:149`；`BattleWorld.cpp:374-390`；`Stage1CoreParity` / `Stage2DeliciousParity` / `BattlePlayerSystem` |
+| 3 | 叠种升级（`upgrade/target_card`）、动态 `+50` 加价 | **✅ 已闭环验证** | `UpstreamCardMeta.h:135/487`；`BattleWorld.cpp:251-285/327-370/437-458`；`FvmGameApp.cpp:2695/4409`；`Stage1CoreParity` |
+| 4 | 夜行卡白昼休眠、咖啡粉 0/1/2 转唤醒且不解除冰冻 | **✅ 已闭环验证** | `GameDataTypes.h:37-45`；`BattleWorld.cpp:402-405`；`Phase4CardsA.cpp:1628-1681`；`UpstreamCardMeta.h:46`；`Stage1CoreParity` |
+| 5 | 美味岛 21 卡 0/1/2 转精修 + 86×9 技能等级 | **✅ 已闭环验证** | `DeliciousCards.cpp:1650`；`UpstreamCardMeta.h:357/487`；`DataCatalog.cpp:149`；`BattleWorld.cpp:374-390`；`Stage1CoreParity` / `Stage2DeliciousParity` / `BattlePlayerSystem` |
 | 6 | 限时判负、`hp_ratio` 提前刷波、双 BOSS 独立倍率 | **✅ 已闭环验证** | `DataCatalog.cpp:375/421-426/449-477`；`BattleWorld.cpp:887-982/1095-1135`；`FvmGameApp.cpp:1326/4409`；`Stage1CoreParity` |
 | 7 | 其余章节部分 BOSS 专属细化（神殿 3 BOSS 已精修） | **✅ Stage 4 18 BOSS + Stage 7C 雪地 3 BOSS 闭环；B 组 19 BOSS ⏳ 远期** | `DeliciousEnemies.cpp:1878`；`Phase4EnemiesA.cpp:5514`；`Phase4BossesA2.cpp:4903`；`SnowEnemies.cpp:1327/1540/2108/2591`；`Stage4All18BossesAndCardsParity` / `Stage7Snowy4399And120HzParity` |
 | 8 | PC 存档 v1.4→v1.9 双向无损互导 + ArkTS `DocumentViewPicker` | **✅ 已闭环验证** | `SaveManager.cpp:776/850/1703/1721/1744/2325`；`FvmGameApp.cpp:1400` 附近；`OhosAppHost.cpp:209-226`；`NapiEntry.cpp:194-239`；`NativeBridge.ets:106-121`；`Index.ets:31-42`；`UpstreamSaveMigration` |
@@ -99,7 +99,7 @@ CompileArkTS: passed
 
 | 项目 | 结论 | 代码与锚点 |
 | :--- | :--- | :--- |
-| Stage 8 应用元数据与多语言 | **✅** | `AppScope/app.json5`（`com.suixin.fvm` / `3.2.0.0` / `3020000` / `FVM-Reborn`）；4 份 `oh-package.json5` 均 `3.2.0`；`AppScope` 与 `entry` 三语 `string.json` 键集合一致；`entry/src/main/resources/{base,dark}/element/color.json` 统一 `#14100C`；`OhosAppHost.cpp:138` 版本上报 `3.2.0.0` |
+| Stage 8 应用元数据与多语言 | **✅** | `AppScope/app.json5`（`com.suixin.fvm` / `3.2.0.0` / `3020000` / `FVM-Reborn`）；3 份 `oh-package.json5` 均 `3.2.0`；`AppScope` 与 `entry` 三语 `string.json` 键集合一致；`entry/src/main/resources/{base,dark}/element/color.json` 统一 `#14100C`；`OhosAppHost.cpp:138` 版本上报 `3.2.0.0` |
 | Stage 8 1:1 分层图标 | **✅** | `background.png` 1024×1024 全不透明暖金放射底（alpha `(255,255)`）；`foreground.png` 上游主标题 760×272 居中（bbox `132,376,892,648`，最小安全边距 `132px`）；`AppScope`/`entry` 双路 `cmp` 字节一致；`startIcon.png` 256×256 圆角合成、角点 alpha 0 |
 | Stage 9 全局文字精修 | **✅** | `TextAtlasCache` 新增 `CleanInk` 与 `DrawTextAligned`（`TextAtlasCache.h:42-46/96-108`）；`FvmGameApp.cpp`/`TownPanelsUI.cpp` 12 项精修（任务气泡、4399 热区+铭牌、ConfigMenu、金币右对齐、卡砖去转职、魔塔限宽、背包 `y<=928`、合成屋成功率/四叶草、商城确认、实验室 `(1040,182,1.32)`、EditMenu 胶囊、备战室衬底/雷雪铭牌、战斗 HUD `F3`/波次/BOSS） |
 | Stage 10 同根同源 Fork | **✅** | 上游 `18269af89` 完整历史晋升根仓库 `main`；`.git/info/attributes` 保留 `scripts/skill_init/skill_init.gml -text`；上游业务目录 `git diff 18269af89` 为空；`.gitignore` 锚定 `/third_party/` 且 `stb_vorbis.c`/`memory_optimizer.json` 不被忽略 |
@@ -127,7 +127,7 @@ CompileArkTS: passed
 - `UpstreamCardMeta.h` 7 项 `nocturnalWakeShape`；`BattleWorld::SpawnCardDirect`（`BattleWorld.cpp:402-405`）白昼休眠；`Phase4CardsA.cpp:1628-1681` `CoffeeGroundsCard` 0/1/2 转同格/3×3/全屏唤醒且不清目标 `frozenTimer/isFrozen`。
 
 ### 3.5 差距 5：美味岛 21 卡精修 + 86×9 技能 ✅
-- `DeliciousCards.cpp:1650` 21 卡精修；`kSkills`（`UpstreamCardMeta.h:349`）86×9；`BattleWorld::SpawnCardDirect` 单次技能缩放；第 9 章 `SnowCards.cpp` 2 卡 + `SnowEnemies.cpp` 8 鼠/3 BOSS/子实体全量注册；回归 `Stage1CoreParity` / `Stage2DeliciousParity` / `Stage7Snowy4399And120HzParity`。
+- `DeliciousCards.cpp:1650` 21 卡精修；`kSkills`（`UpstreamCardMeta.h:357`）86×9；`BattleWorld::SpawnCardDirect` 单次技能缩放；第 9 章 `SnowCards.cpp` 2 卡 + `SnowEnemies.cpp` 8 鼠/3 BOSS/子实体全量注册；回归 `Stage1CoreParity` / `Stage2DeliciousParity` / `Stage7Snowy4399And120HzParity`。
 
 ### 3.6 差距 6：限时/波次/双 BOSS ✅
 - `DataCatalog::LoadLevel`（`DataCatalog.cpp:375/421-426/449-477`）帧数单位与双 BOSS 独立倍率；`BattleWorld` 限时判负/提前刷波（`:887-1135`）；回归 `Stage1CoreParity`。
@@ -169,4 +169,4 @@ CompileArkTS: passed
   - 全仓 `spr_*` 存在性扫描：**1248 个完整精灵字面量全部命中 manifest，0 真实缺失**（16 个动态前缀/JSON key 已区分）。
   - 签名 HAP：`entry/build/default/outputs/default/entry-default-signed.hap` = **424,202,132 字节**（`entry-default-unsigned.hap` = 424,109,354 字节），仅 `./scripts/build_and_deploy.sh build`，**未操作模拟器/设备**。
   - 三份文档 `file:line` 引用 Python 自检：**0 越界（0 invalid references）**。
-- **Sync Fork 就绪**：`upstream` 指向 Spring-SG/FVM-Reborn，`origin` 指向 `git@github.com:Suixin04/FVM-Reborn-Harmony.git`；推送尝试结果以任务回报为准。
+- **Sync Fork 就绪**：`upstream` 指向 `Spring-SG/FVM-Reborn`，`origin` 指向 `git@github.com:Suixin04/FVM-Reborn-Harmony.git`，可通过 `./scripts/sync_upstream.sh` 一键拉取合并上游并执行离线资产重建与 Headless 回归。

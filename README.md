@@ -1,4 +1,4 @@
-# 美食大战老鼠：重生 · HarmonyOS NEXT 原生移植（FVM-Reborn-HarmonyOS）
+# 美食大战老鼠：重生 · HarmonyOS NEXT 原生移植（FVM-Reborn-Harmony）
 
 > **Food vs Mice: Reborn** — 将经典塔防《美食大战老鼠：重生》从 GameMaker Studio 2 / GML 完整重写为 **HarmonyOS NEXT 纯原生 C++17 + OpenGL ES 3.0+** 工程。  
 > 游戏内容、数值、关卡与界面 1:1 对齐上游 **`v3.2.0`（`18269af89`）**；应用版本 **`3.2.0.0`**（`versionCode 3020000`），包名 `com.suixin.fvm`。  
@@ -119,6 +119,8 @@ FVM/
 - 设备安装/运行仅允许脚本内置白名单 `127.0.0.1:5559` / `127.0.0.1:5561` 或非 localhost USB 真机；`5555` / `5557` 被严格禁止。
 
 ### 4. 宿主机无头测试
+首次运行前请先执行第 1 步生成离线资产（若系统 `PATH` 已安装 `cmake`，可直接用 `cmake` 替代下方 DevEco Studio 内置路径）：
+
 ```bash
 /Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/build-tools/cmake/bin/cmake -S tests/headless -B tests/build
 /Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/build-tools/cmake/bin/cmake --build tests/build -j 4
@@ -130,7 +132,7 @@ FVM/
 
 ## 🔄 随上游同步指南
 
-本仓库与上游同根同源，`upstream` 远端指向 `https://github.com/Spring-SG/FVM-Reborn.git`，`origin` 指向本移植仓库。
+本仓库与上游同根同源，`upstream` 远端指向 `https://github.com/Spring-SG/FVM-Reborn.git`，`origin` 指向本移植仓库（[`Suixin04/FVM-Reborn-Harmony`](https://github.com/Suixin04/FVM-Reborn-Harmony)）。
 
 ### 方式 A：一键同步脚本
 ```bash
