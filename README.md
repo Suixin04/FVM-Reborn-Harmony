@@ -1,235 +1,170 @@
-# 美食大战老鼠：重生
+# 美食大战老鼠：重生 · HarmonyOS NEXT 原生移植（FVM-Reborn-HarmonyOS）
 
-《美食大战老鼠：重生》是一款基于 GameMaker 引擎重新编写的《美食大战老鼠》同人游戏，旨在回归塔防初衷，优化不合理的游戏体验。
-
----
-
-## 📋 目录
-
-- [美食大战老鼠：重生](#美食大战老鼠重生)
-  - [📋 目录](#-目录)
-  - [软件简介](#软件简介)
-  - [分支说明](#分支说明)
-  - [权限声明](#权限声明)
-  - [免责声明](#免责声明)
-  - [安装与运行](#安装与运行)
-  - [构建方式](#构建方式)
-    - [前置要求](#前置要求)
-    - [命令行一键构建（推荐）](#命令行一键构建推荐)
-    - [在 GameMaker 中手动构建](#在-gamemaker-中手动构建)
-    - [Windows 动态库构建](#windows-动态库构建)
-  - [工具脚本](#工具脚本)
-    - [gen_level_hashes.py](#gen_level_hashspy)
-    - [gen_sprite_trim.py](#gen_sprite_trimpy)
-    - [enable_bc7.py](#enable_bc7py)
-    - [fill_cucur_pyramid_hard.py](#fill_cucur_pyramid_hardpy)
-  - [贡献指南](#贡献指南)
-  - [问题反馈](#问题反馈)
+> **Food vs Mice: Reborn** — 将经典塔防《美食大战老鼠：重生》从 GameMaker Studio 2 / GML 完整重写为 **HarmonyOS NEXT 纯原生 C++17 + OpenGL ES 3.0+** 工程。  
+> 游戏内容、数值、关卡与界面 1:1 对齐上游 **`v3.2.0`（`18269af89`）**；应用版本 **`3.2.0.0`**（`versionCode 3020000`），包名 `com.suixin.fvm`。  
+> 原版 GameMaker 上游项目说明已归档至 [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)。更多移植细节见 [项目总览](docs/PROJECT_CONTEXT_OVERVIEW.md)、[上游对照参考](docs/UPSTREAM_TO_CPP_PORTING_REFERENCE.md)、[差距与路线图](docs/PORTING_GAP_AND_ROADMAP.md)。
 
 ---
 
-## 软件简介
+## ✨ 项目简介与上游致谢
 
-《美食大战老鼠：重生》是使用 GameMaker 引擎重新编写的美食大战老鼠同人游戏，旨在回归塔防初衷，优化不合理的游戏体验。
+本项目是开源项目 [**Spring-SG/FVM-Reborn**](https://github.com/Spring-SG/FVM-Reborn)（《美食大战老鼠：重生》）的 HarmonyOS NEXT 原生移植 Fork。
 
-## 分支说明
+- **诚挚致谢**：上游项目作者 **Spring曙光** 及全体社区贡献者长期维护的 GML 源码、关卡数据、移植文档与美术资源，是本项目得以忠实还原经典体验的基础。
+- **原作致敬**：感谢 4399《美食大战老鼠》原作开发与运营方 **上海欢乐互娱** 创造的经典塔防玩法与一代玩家的共同回忆。
+- **同根同源**：本仓库直接继承上游 `v3.2.0` 的完整 Git 历史（根提交链与 `18269af89` 一致），上游的 `FVM-reborn.yyp`、`objects/`、`sprites/`、`sounds/`、`datafiles/`、`scripts/`、`tools/` 等均保留在仓库根目录；鸿蒙原生工程位于 `entry/`、`AppScope/`、`tools/port_pipeline/`、`tests/headless/` 与 `scripts/`。
 
-本仓库包含以下主要分支：
+### 开源协议与素材声明
 
-- **master(gitee)/main(github)**：稳定版分支，用于发布经过测试的稳定版本。建议通过此分支开发修改版。
-- **develop**：开发版分支，用于进行日常开发和功能迭代。
+| 内容 | 协议 / 权利归属 | 说明 |
+| :--- | :--- | :--- |
+| HarmonyOS 原生移植代码、离线管线与文档 | **GPL-3.0**（见 [LICENSE](LICENSE)） | 衍生分发须提供源码、保留版权声明、标注修改，并以 GPL-3.0 发布 |
+| 上游自制贴图、UI 素材与文案 | **CC BY-NC-SA 4.0**（见 [CC_BY-NC-SA.txt](CC_BY-NC-SA.txt)） | 须署名、**禁止商用**、相同方式共享 |
+| 4399《美食大战老鼠》原版美术、音频、商标与玩法素材 | 归原权利人所有 | 仅用于非商业性的学习、研究与经典体验保存；本项目不提供任何商业授权 |
 
-## 权限声明
-
-本软件基于 **GNU General Public License v3.0 (GPL 3.0)** 许可证开源。
-
-您可以自由地：
-- **复制** — 复制和分发本软件
-- **修改** — 对本软件进行修改
-- **再分发** — 分发修改后的版本
-
-但必须遵守以下条款：
-- **提供源代码** — 分发时必须同时提供完整的源代码
-- **保留版权声明** — 必须保留原始版权声明
-- **标注修改内容** — 必须明确标注对原作的修改
-- **相同许可证** — 修改后的作品必须同样以 GPL 3.0 许可证发布
-
-详细条款请参阅 [GPL 3.0 许可证全文](https://www.gnu.org/licenses/gpl-3.0.html)。
-
-本仓库中我们自制的贴图和文案由**CC BY-NC-SA**协议授权。这些内容包括：
-- 所有的关卡气泡贴图
-- 设置菜单和编辑菜单贴图
-- 软件图标和游戏主标题贴图
-- 情报岛内的详细介绍文案
-
-这代表你使用这些贴图和文案时，需要遵守以下条款：
-- **署名** - 必须注明来源。
-- **非商用** - 不得用于商业用途。
-- **相同方式共享** - 允许修改创作，但衍生作品必须使用与原作品完全相同的许可协议。
-
-其余原版贴图和文案版权属于欢乐互娱公司，使用时需要遵守原权利方协议。
-
-详情参见 [CC BY-NC-SA协议条款](https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode.en)
-
-## 免责声明
-
-本软件为同人作品，所有原版美术资源版权归属于欢乐互娱公司。本作品仅用于学习和交流目的，严禁任何形式的商业使用。如果您用于商业用途，由此产生的一切后果请自行承担。
-
-## 安装与运行
-
-本软件仅支持Windows平台，在release中下载并解压压缩包后，运行可执行文件即可开始游戏。游玩过程中请不要修改资源文件夹中的任何文件，否则造成的游戏崩溃等问题后果自负。
-
-## 构建方式
-
-### 前置要求
-
-| 依赖 | 说明 |
-| --- | --- |
-| **GameMaker** | 需安装 IDE 与对应运行时（当前开发环境为 runtime `2024.14.4.x`） |
-| **Visual Studio 2019/2022** | 仅 YYC 构建需要，须勾选「使用 C++ 的桌面开发」工作负载（MSVC v142） |
-| **Python 3** | 运行 `tools/` 下的生成脚本；命令需为 `py -3` 或 `python` |
-| **Pillow** | 仅 `gen_sprite_trim.py` 需要，`pip install pillow` |
-
-VM 构建无需 Visual Studio，其余依赖与上表一致。
-
-### 命令行一键构建（推荐）
-
-项目自带 `tools/build.bat`，在仓库根目录执行（或直接双击）即可完成一次完整构建：
-
-``` bat
-tools\build.bat
-```
-
-脚本按三步执行：
-
-1. **重跑数据表生成脚本** —— `gen_level_hashes.py`（关卡哈希表）、`gen_sprite_trim.py`（敌人贴图包围盒表）。任一步失败会立即中止，避免带着过期的哈希表打包。
-2. **清理上一次的构建产物** —— 父目录下的 `output\FVM-reborn`（上次的 `data.win` / exe / dll）以及 `build_out\*.zip`、`*.log`。
-3. **调用 Igor 命令行 + YYC 编译打包**，产物为 `build_out\FVM-reborn_yyc.zip`。
-
-脚本会自动从 `ProgramData` 里挑最新的可用的 runtime，并从 `%APPDATA%\GameMakerStudio2*` 下找含 `licence.plist` 的用户目录，通常无需任何配置。
-
-常用参数：
-
-| 参数 | 作用 |
-| --- | --- |
-| 无参数 | 默认：清理产物 + 增量 YYC 构建（最快，热缓存约 3 分钟） |
-| `-noclean` | 什么都不删，连增量产物也保留 |
-| `-deepclean` | 额外物理删除 `cache\FVM-reborn`，强制全量重建（冷缓存约 13 分钟，仅怀疑缓存损坏时用） |
-| `-vm` | 改用 VM 构建，不跑 C++ 编译，适合只验证 GML 逻辑 |
-| `-log` | Igor 输出写入 `build_out\igor_build.log`（构建期间控制台无进度） |
-| `-nobuild` | 只跑生成脚本 + 清理，不真正构建 |
-
-可选环境变量（仅当自动探测失败时需要手动指定）：
-
-| 变量 | 说明 |
-| --- | --- |
-| `PYTHON` | Python 解释器命令，默认先找 `py -3` 再找 `python` |
-| `GM_RUNTIME` | 运行时根目录，如 `C:\ProgramData\GameMakerStudio2\Cache\runtimes\runtime-2024.14.4.268` |
-| `GM_USER_FOLDER` | 含 `licence.plist` 的用户目录 |
-
-> **注意**
-> - 构建前请关闭 GameMaker IDE，否则 `output\` 与 `cache\` 下的文件被占用会导致清理或编译失败。
-> - 只拿到 zip 想实机验证时，解压后直接运行 `FVM_Reborn.exe` 即可；存档写入 `%LOCALAPPDATA%\FVM_Reborn\`，因此**不要**把游戏放在需要管理员权限的目录。
-> - `build.bat` 必须保持 **GBK(936) 编码 + CRLF 行尾**，改成 UTF-8 或 LF 会让 cmd 解析错位。
-
-### 在 GameMaker 中手动构建
-
-如果想在 IDE 里构建，按以下步骤操作：
-
-- 在 **GameMaker** 中打开本项目（`FVM-reborn.yyp`）
-- 若使用 YYC：下载 **Visual Studio** 并安装 MSVC v142 生成工具，然后在 GameMaker 的「文件 - 首选项 - 平台 - Windows」中设置 VS 路径
-- 点击「构建 - 创建可执行文件」即可
-
-如果使用 VM 构建，则无需额外配置，直接构建即可。
-
-### Windows 动态库构建
-
-由于使用到了 [7zip](https://github.com/ip7z/7zip) 来解压文件，引入了 git submodule，如果需要构建 windows 的原生动态库，则需要先执行
-
-``` bash
-git submodule update --init --recursive
-```
-
-## 工具脚本
-
-`tools/` 下是开发期用的辅助脚本。除 `build.bat` 外均为 Python 脚本，**一律在仓库根目录执行**（脚本自身按文件位置定位项目根，路径不用改）。
-
-> 生成类脚本（`gen_level_hashes.py`、`gen_sprite_trim.py`）的输出会被编译进游戏，**不要手改**产物，需要更新就重跑脚本。
-
-### gen_level_hashes.py
-
-生成 `scripts/level_hashes/level_hashes.gml` —— 内置关卡文件的哈希表。
-
-``` bash
-python tools/gen_level_hashes.py           # 重新生成
-python tools/gen_level_hashes.py --check   # 只比对，不写文件；有差异退出码为 1
-```
-
-**改了 `datafiles/level_data/` 下任何关卡 JSON 之后必须重跑**，否则游戏读到的哈希与内置表不一致，会判定文件损坏并拒绝加载、把玩家退回地图。
-
-说明：
-
-- 之所以要这张表，是因为 GameMaker 的 `buffer_load` 在权限、杀毒软件、中文路径等情况下会**静默读坏**（返回空或半截内容却不报错），关卡数据一旦读坏，战斗会直接从错误的网格/波次上运行且毫无提示。
-- 表放在 GML 资源里而不是 `datafiles/`，因为 `datafiles` 本身也可能被读坏——不能拿不可信数据当校验基准。
-- 哈希算法为逐字节双 32 位混合，**跳过空格、`\t`、`\n`、`\r`**，因此对缩进和 CRLF/LF 差异免疫；末尾的 `\x00` 终止符不计入。算法须与 `scripts/level_integrity` 保持一致，改动任一侧都要同步。
-- 想在测试版跳过关卡校验，可把 `obj_game_init` 的 `global.level_hash_verify` 设为 `false`。
-
-### gen_sprite_trim.py
-
-生成 `scripts/sprite_trim_get/sprite_trim_get.gml` —— 敌人贴图的**不透明包围盒**表。
-
-``` bash
-python tools/gen_sprite_trim.py
-```
-
-敌人列表取自 `scripts/enemy_init` 中的 `"spr":` 字段，脚本逐张读取**第 0 帧**的 alpha 包围盒。绘制时用 `draw_sprite_part_ext` 只贴可见部分，避免留白极大的贴图在预览里飘出裁剪框。缺少 Pillow 时脚本会直接报错退出；查不到记录的精灵会退回「整张画布」的旧行为，不会崩溃。
-
-**新增或替换敌人美术后重跑一次即可。** 注意第 0 帧必须按 `.yy` 里 `Keyframes` 的顺序取，`sprites/` 下的 PNG 文件名是 GUID，按文件名排序会量到随机一帧。
-
-### enable_bc7.py
-
-把纹理压缩从 bz2 切换到 BC7（接入 `extensions/TextureEncode`），或切回去。
-
-``` bash
-python tools/enable_bc7.py            # 全部纹理组切到 BC7（BCN -u2）
-python tools/enable_bc7.py --revert   # 切回 bz2
-```
-
-脚本只做两件事：在 `.yyp` 的 `resources` 里补上扩展条目（已存在则跳过），以及把 `TextureGroups` 段里每个组的 `compressFormat` / `customOptions` 改成目标值。**改完必须重新构建**才会生效，且首次切换后所有纹理页会重新编码。
-
-实测收益（14 个纹理组）：
-
-| 项目 | bz2 | BC7 |
-| --- | --- | --- |
-| 发布 zip | 1187 MB | 737 MB |
-| 主菜单显存占用 | 1594 MB | 597 MB |
-| `data.win` | 943 MB | 1149 MB |
-
-`data.win` 变大是因为 BC7 裸块比 bz2 页大，但前者能被 deflate 压掉近一半，整体仍是净收益。质量档由脚本内的 `QUALITY` 控制（`-u0`～`-u4`，数值越大越慢、边缘越干净）；若要发布到 macOS/mobile，需改用 BC3（`-3`）。
-
-### fill_cucur_pyramid_hard.py
-
-重填沙漠关卡 `cucur_pyramid_hard.json` 的波次配置，属于一次性的关卡数据加工脚本。
-
-``` bash
-python tools/fill_cucur_pyramid_hard.py            # 默认 seed=20261117
-python tools/fill_cucur_pyramid_hard.py --seed N   # 换随机种子
-```
-
-规则：第 2～4 波的前 9 个小波用沙漠组敌人随机补到 21 个（保留原有敌人），第 10 个小波整体替换为第 1 波第 10 小波的副本；第 4 波的小波复制到第 6、8、9 波（只换 `subwaves`，第 9 波仍保持 BOSS 波身份）；第 5、7 波这两个 BOSS 波保持不动。写回时沿用原文件的紧凑 JSON + 尾部 `\x00` 格式。
-
-**这个脚本会覆盖关卡文件，运行后记得再跑一次 `gen_level_hashes.py`**（`build.bat` 已自动包含这一步）。
-
-## 贡献指南
-
-欢迎通过 fork 提交您的贡献！如果您希望参与开发，请遵循以下步骤：
-1. Fork 本仓库；
-2. 在 main 分支基础上创建您的功能分支；
-3. 提交更改并发起 Pull Request。
-
-## 问题反馈
-
-如果您在使用过程中遇到问题，或有改进建议，欢迎通过 Issues 页面提交反馈。
+> 本项目为社区非商业用爱发电项目，与 4399 / 上海欢乐互娱无隶属或授权关系。若权利人认为内容不当，请联系移除。
 
 ---
-**注意**：本项目为爱好者作品，与官方无关。请支持官方正版游戏。
+
+## 🏗️ 相对上游的核心架构改变（What Changed）
+
+### 1. 引擎彻底原生重写
+- **从 GameMaker Studio 2 / GML 到纯原生 C++17**：全部战斗逻辑、UI 布局、动画状态机与存档系统均以确定性 60Hz C++17 重写，编译选项 `-std=c++17 -fno-exceptions -Wall -Wextra`。
+- **零 WebView、零商业引擎黑盒**：渲染走 **OpenGL ES 3.0+**（8 槽多纹理实例化合批），音频走 **OHAudio** 48kHz 低时延混音，文字走 **OH_Drawing / HarmonyOS Sans** 光栅化，生命周期与窗口管理完全基于 HarmonyOS NDK。
+- **双端同源**：`entry/src/main/cpp/` 同一套核心源码同时编译为 HarmonyOS `libfvm_native.so` 与 macOS 宿主机 Headless 测试可执行文件，19 个套件 / 3,810 项断言保护经典行为不回归。
+
+### 2. `FVMPAK01` 离线资产编译管线
+- 从同仓上游 `.yyp` / `.gml` / `sprites/` / `sounds/` / `datafiles/` 自动抽取：
+  - **12 张顶层 JSON 数据表**与 **310 个关卡 JSON**（逐字节复制，保留末尾 NUL 与双 32 位完整性哈希）；
+  - **15 组 WebP 纹理图集**（2,040 精灵 / 308 页 / 108 非方页，MaxRects 紧致装箱）；
+  - **48kHz 立体声 OGG Vorbis 音频包**（80 条音轨 + `audio_manifest.json`）。
+- 统一封装为带索引的 `FVMPAK01` 容器（`entry/src/main/resources/rawfile/{data,packs}/`），支持 `mmap`/`pread` 线程安全读取与按需异步解码。
+- 管线脚本保留双路径探测：既支持同根同源仓库布局（上游就在仓库根），也兼容旧的 `third_party/FVM-Reborn/` 子仓布局。
+
+### 3. 内容与经典体验 1:1 对齐至 `v3.2.0`
+- **9 大章节 / 163 节点 / 310 关卡**：包含第 9 章「雷雪探险」、`snowstorm` 5×5 暴风雪冻结/减速、5 波雪地先锋与 Olaf / 冰霜巨人 / Elsa 三位雪地首领。
+- **86 张卡牌 / 219 转职形态 / 86×9 技能**：含 `sea_salt` 解冻解石化海盐护盾、`ice_cream_pult` 大雪糕溅射冰冻。
+- **172 种敌人 / 43 位多阶段 BOSS**：无白名单豁免全量注册，含子实体、护盾、召唤与弹幕阶段。
+- **英雄主角 + 18 武器 + 18 宝石**：3 武器槽、每武器 3 宝石槽、主动宝石技能与战场部署/铲子回收。
+- **完整元游戏**：魔塔蛋糕 142 关、86 卡 / 69 关 / 125 敌情报岛、30 道食神谱（3 阶×10）、93 项任务、77 种商城/营地商品、26 套时装、猫博士实验室 JSON 关卡工坊。
+- **4399 官方版场景融合**：美味镇 6 大建筑直点热区（含悬停暖金高亮 + 名称铭牌）、合成屋四叶草 `0~4` 阶倍率（`1.0/1.2/1.4/1.8/2.0`）+ 实时成功率 `%` + `≥6★` 掉星风险与保级保险。
+- **PC 存档双向无损互通**：支持上游 PC 版 `v1.4 ~ v1.9` `saveN.json` 自动迁移导入与标准 `v1.9` 导出备份，经 HarmonyOS `DocumentViewPicker` 选择文件；5 存档槽与 6 套自定义编队持久化。
+
+---
+
+## 📱 HarmonyOS NEXT 原生特性与性能打磨
+
+- **120Hz 亚帧插值**：`OH_DisplaySoloist` 独立渲染线程 + 60Hz 确定性逻辑累加器解耦；敌人/子弹/守卫/火苗/选卡滚动条做 2D 子帧线性插值，`>160px` 瞬移直接 snap 防拉丝；游戏设置内可一键开关（120Hz / 60Hz 回报帧率自动切换）。
+- **8 槽多纹理实例化合批**：8-Slot Multi-Texture Instanced Batching，实战稳态约 **`9 ~ 14 DrawCalls`**。
+- **FFRT 异步图集预热与双帧防抖**：`SpriteAtlasManager` 在 OHOS 上经 FFRT 后台解码 WebP 页；`EvictToBudget` 同时钉住当前帧与紧邻上一帧热页，激战帧首不再重复解码抖动。
+- **2× Retina 文字与清晰排版**：整数 2× 超采样光栅化（`HarmonyOS Sans SC / Digit`）与 `TextAtlasCache` LRU 缓存；`CleanInk` 无描边深墨样式 + `DrawTextAligned` 任意锚点右对齐/垂直居中，彻底解决浅底糊字、金币撞 `G`、魔塔/背包/实验室/战斗 HUD 溢出问题。
+- **OHAudio 混音与 HMS 场景感知**：48kHz BGM/SFX 独立原子增益；`GameServiceKit`（`HMS_GamePerformance`）动态符号可选解析，初始化/开关/房间切换时上报包-配置-场景信息，缺失时优雅降级。
+- **多形态设备适配**：Phone / Tablet / 折叠屏动态视口 / 2in1 PC；支持键鼠快捷键 `1~0, Q, ZXC, Shift, Space, F3`、滚轮、右键取消、系统返回键逐级拦截；暖金放射光芒分层应用图标（`layered_image` = `foreground.png` + `background.png`）与 `startIcon.png`、中/英/简多语言、`#14100C` 启动背景。
+
+---
+
+## 📂 仓库目录结构
+
+```text
+FVM/
+├── AppScope/                    # 应用级元数据（bundleName=com.suixin.fvm，versionName=3.2.0.0）
+│   └── resources/               # 分层图标 foreground/background、中英文字符串
+├── entry/                       # HarmonyOS entry 模块（ArkTS 薄壳 + C++ 原生引擎）
+│   ├── src/main/cpp/            # C++17 原生实现（engine / game / platform / third_party/stb_vorbis.c）
+│   ├── src/main/ets/            # EntryAbility / Index / NativeBridge / MemoryBridge
+│   ├── src/main/resources/      # 多语言、颜色、base profile、rawfile（data/packs 由管线生成并忽略入库）
+│   └── build/                   # 构建产物（忽略）
+├── tests/headless/              # macOS 宿主机 Headless 单测（19 套件 / 3,810 断言）
+├── tools/port_pipeline/         # 离线资产管线（extract_tables / pack_atlases / convert_audio / verify_assets）
+├── scripts/                     # build_and_deploy.sh / rebuild_assets.sh / sync_upstream.sh + 上游 GML 脚本
+├── docs/                        # 移植与架构文档（ARCHITECTURE_BLUEPRINT.md 为 125 行历史宪法）
+├── FVM-reborn.yyp / objects/ / sprites/ / sounds/ / datafiles/ / scripts/ / tools/ ...  # 上游 GameMaker 源码与资源（同根同源保留）
+├── LICENSE / CC_BY-NC-SA.txt    # GPL-3.0 与 CC BY-NC-SA 4.0
+├── build-profile.json5          # 入库的公开脱敏构建模板（signingConfigs: []）
+└── build-profile.local.json5    # 可选本地签名配置（已忽略，不入库）
+```
+
+---
+
+## 🚀 快速开始
+
+### 环境要求
+- DevEco Studio（HarmonyOS SDK API 26 / `26.0.0`，含 NDK arm64-v8a 与 hvigor）
+- Python 3 + `pillow`（或用 `uv run --with pillow`）
+- `ffmpeg` / `ffprobe`（仅全量重编音频时需要）
+- CMake 3.16+（DevEco SDK 自带或系统安装）
+- macOS 用于宿主机 Headless 单测
+
+### 1. 还原/重建离线资产
+仓库不提交体积较大的 `rawfile/{data,packs}/`，首次检出后运行：
+
+```bash
+./scripts/rebuild_assets.sh            # 全量：抽取数据表 → 打包图集 → 转码音频 → 校验
+./scripts/rebuild_assets.sh --verify-only   # 仅校验已有产物
+./scripts/rebuild_assets.sh --data-only     # 仅重建数据表
+```
+
+脚本会自动探测 `uv`（含 `$HOME/.local/bin/uv`）：有 `uv` 时以 `uv run --with pillow` 打包图集；无 `uv` 时回退系统 Python + Pillow 并给出清晰提示。
+
+### 2. 配置签名（二选一）
+- **DevEco Studio**：打开项目 → `File > Project Structure > Signing Configs` 登录华为账号并勾选 **Automatically generate signature**。
+- **本地配置文件（推荐贡献者）**：将你的签名配置写入 `build-profile.local.json5`（已加入 `.gitignore`，不会入库），格式与 `build-profile.json5` 相同但包含 `app.signingConfigs` 与 `products[0].signingConfig`。`scripts/build_and_deploy.sh build` 会在构建前临时替换并注册 `trap`，无论成功、失败或中断都自动恢复公开脱敏版 `build-profile.json5`。
+
+### 3. 构建签名 HAP
+```bash
+./scripts/build_and_deploy.sh build
+```
+- 签名产物：`entry/build/default/outputs/default/entry-default-signed.hap`
+- 若未配置 `build-profile.local.json5` 且未开启自动签名，脚本会回退检测 `entry-default-unsigned.hap` 并提示配置方式。
+- 设备安装/运行仅允许脚本内置白名单 `127.0.0.1:5559` / `127.0.0.1:5561` 或非 localhost USB 真机；`5555` / `5557` 被严格禁止。
+
+### 4. 宿主机无头测试
+```bash
+/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/build-tools/cmake/bin/cmake -S tests/headless -B tests/build
+/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/build-tools/cmake/bin/cmake --build tests/build -j 4
+./tests/build/fvm_headless_tests
+```
+当前基线：**19 套件 / 3,810 项断言全部通过**，`-std=c++17 -fno-exceptions -Wall -Wextra` 零警告。
+
+---
+
+## 🔄 随上游同步指南
+
+本仓库与上游同根同源，`upstream` 远端指向 `https://github.com/Spring-SG/FVM-Reborn.git`，`origin` 指向本移植仓库。
+
+### 方式 A：一键同步脚本
+```bash
+./scripts/sync_upstream.sh            # 默认同步 upstream/develop
+./scripts/sync_upstream.sh main       # 或指定分支
+```
+脚本依次执行：检查工作区干净 → `git fetch upstream <branch>` → `git merge upstream/<branch>` → `./scripts/rebuild_assets.sh` 重建/校验资产 → CMake 构建并运行 Headless 回归测试。
+
+### 方式 B：GitHub Sync Fork
+在 GitHub 仓库页面点击 **Sync fork → Update branch**，然后在本地：
+
+```bash
+git pull --ff-only
+./scripts/rebuild_assets.sh
+```
+
+---
+
+## 📚 文档导航
+
+- [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md) — 上游 GameMaker 项目原版说明
+- [docs/PROJECT_CONTEXT_OVERVIEW.md](docs/PROJECT_CONTEXT_OVERVIEW.md) — 项目定位、模块规模、运行链路与 Stage 1–10 演进总览
+- [docs/UPSTREAM_TO_CPP_PORTING_REFERENCE.md](docs/UPSTREAM_TO_CPP_PORTING_REFERENCE.md) — 上游 GML/数据/实体到 C++17 的逐项 1:1 对照与扩展范式
+- [docs/PORTING_GAP_AND_ROADMAP.md](docs/PORTING_GAP_AND_ROADMAP.md) — 保真审计、10 项差距闭环矩阵与远期路线图
+- [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) — Phase 0–2 历史架构蓝图（125 行，保持不改）
+
+---
+
+## 🤝 贡献与致谢
+
+欢迎提交 Issue / PR 改进 HarmonyOS 适配、渲染性能、排版细节与上游同步。提交前请确保：
+1. `./scripts/rebuild_assets.sh --verify-only` 通过；
+2. Headless 19 套件全绿且零编译警告；
+3. 不提交 `build-profile.local.json5`、`local.properties`、签名证书或生成的 `rawfile/{data,packs}/`；
+4. 保留上游版权与协议声明，新增原生代码以 GPL-3.0 发布。
+
+再次感谢 **Spring曙光**、**FVM-Reborn** 社区全体贡献者以及所有热爱《美食大战老鼠》的玩家。

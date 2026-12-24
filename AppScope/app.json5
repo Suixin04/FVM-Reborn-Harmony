@@ -1,0 +1,11 @@
+{
+  "app": {
+    "bundleName": "com.suixin.fvm",
+    "vendor": "FVM-Reborn",
+    "versionCode": 3020000,
+    "versionName": "3.2.0.0",
+    "buildVersion": "3.2.0",
+    "icon": "$media:layered_image",
+    "label": "$string:app_name"
+  }
+}

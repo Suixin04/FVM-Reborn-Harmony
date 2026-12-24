@@ -1,0 +1,12 @@
+{
+  "modelVersion": "26.0.0",
+  "version": "3.2.0",
+  "license": "GPL-3.0",
+  "description": "《美食大战老鼠：重生》HarmonyOS 原生移植工程（v3.2.0）",
+  "dependencies": {
+  },
+  "devDependencies": {
+    "@ohos/hypium": "1.0.25",
+    "@ohos/hamock": "1.0.0"
+  }
+}

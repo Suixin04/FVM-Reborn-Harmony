@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Food vs Mice: Reborn HarmonyOS native game module (v3.2.0)"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Food vs Mice: Reborn - Classic tower defense reimagined"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Food vs Mice: Reborn"
+    }
+  ]
+}

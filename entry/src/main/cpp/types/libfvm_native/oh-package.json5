@@ -1,0 +1,6 @@
+{
+  "name": "libfvm_native.so",
+  "types": "./index.d.ts",
+  "version": "3.2.0",
+  "description": "FVM Native C++17 Engine NAPI declarations"
+}

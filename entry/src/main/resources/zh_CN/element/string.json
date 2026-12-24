@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "《美食大战老鼠：重生》HarmonyOS 原生游戏模块（v3.2.0）"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "《美食大战老鼠：重生》——回归塔防初衷，优化游戏体验"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "美食大战老鼠：重生"
+    }
+  ]
+}

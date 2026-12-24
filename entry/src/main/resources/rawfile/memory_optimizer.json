@@ -1,0 +1,6 @@
+{
+  "evictFilePages": [
+    "libfvm_native.so",
+    "entry.hap"
+  ]
+}
