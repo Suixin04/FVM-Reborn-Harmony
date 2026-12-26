@@ -40,15 +40,23 @@ public:
     // plus 60Hz player weapon, passive gem and active gem simulation ticks.
     void Step(BattleWorld& world, const InputState& input);
 
-    // Renders active gem HUD buttons (x=390, y=213+idx*80), cooldown masks,
-    // countdowns, star badges, release banners, gem effects and deploy ghost.
+    // Renders deployed main weapon (1.6x, drawX-10, drawY-100, locked to player animIndex),
+    // active gem HUD buttons (x=390, y=213+idx*80), cooldown masks, countdowns,
+    // star badges, release banners, and gem effects.
+    // Optional camShakeX/Y and interpPlayerX/Y (already including footOffset, matching
+    // FvmGameApp::RenderBattle interpPlayerWorldX/Y) keep weapon locked during platform
+    // interpolation and camera shake.
     void Render(
         IRenderBackend* renderer,
         SpriteAtlasManager* sprites,
         TextAtlasCache* text,
         const BattleWorld& world,
         const InputState& lastInput,
-        uint64_t tick
+        uint64_t tick,
+        float camShakeX = 0.0f,
+        float camShakeY = 0.0f,
+        float interpPlayerX = -99999.0f,
+        float interpPlayerY = -99999.0f
     ) const;
 
     // True once the deployed player fired a weapon or triggered an active gem.
@@ -68,6 +76,8 @@ private:
         GemDef def{};
         int level = 0;
         int cooldownTimer = 0;
+        int hudSlot = -1;
+        int activeOrdinal = -1;
         bool triggered = false;
     };
 
@@ -76,6 +86,7 @@ private:
         float x = 0.0f;
         float y = 0.0f;
         uint64_t startTick = 0;
+        int delayTicks = 0;
         int duration = 40;
         float scale = 1.8f;
         float moveVX = 0.0f;
@@ -100,6 +111,7 @@ private:
     std::vector<GemRuntime> secondaryGems_;
     std::vector<GemRuntime> superGems_;
     std::vector<size_t> activeGemIndices_;
+    std::vector<size_t> hudGemIndices_;
 
     std::string attireId_;
     std::string attireSprite_ = "spr_player_character";
@@ -179,7 +191,7 @@ private:
 
     bool MainWeaponHasTarget(const BattleWorld& world, const CardBase& player) const;
     float MainWeaponDamage() const;
-    void TickMainWeapon(BattleWorld& world, const CardBase& player);
+    void TickMainWeapon(BattleWorld& world, CardBase& player);
     void FireMainWeapon(BattleWorld& world, const CardBase& player);
 
     int SuperWeaponCycleFrames() const;

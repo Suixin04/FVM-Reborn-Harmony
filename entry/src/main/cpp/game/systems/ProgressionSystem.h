@@ -272,7 +272,7 @@ public:
     static constexpr int kMaxCardStarLevel = 16;   // Stars 0..16
     static constexpr int kMaxCardShapeIndex = 2;   // Shapes 0..2 (0转/1转/2转)
     static constexpr int kMaxCookbooksPerTier = 2; // Original UI exposes 2 equipped slots per tier
-    static constexpr int kDefaultMaxDeckSlots = 9;
+    static constexpr int kDefaultMaxDeckSlots = 5;
     static constexpr int kAbsoluteMaxDeckSlots = 21;
     static constexpr int kMaxPlayerLevel = 60;
 
@@ -337,11 +337,13 @@ public:
     bool UnlockCard(SaveData& save, const std::string& cardId, const DataCatalog& catalog,
                     int initialStar = 0, int initialMaxShape = 0) const;
 
+    int GetMaxCardStarAllowed(const SaveData& save) const;
+    int GetMaxGemLevelAllowed(const SaveData& save) const;
     int GetUpgradeCardGoldCost(int targetStar) const;
     bool CanUpgradeCardStar(const SaveData& save, const std::string& cardId,
-                            const DataCatalog& catalog, bool requireMaterials = false) const;
+                            const DataCatalog& catalog, bool requireMaterials = true) const;
     bool UpgradeCardStar(SaveData& save, const std::string& cardId,
-                         const DataCatalog& catalog, bool requireMaterials = false) const;
+                         const DataCatalog& catalog, bool requireMaterials = true) const;
 
     // 4399-style craft altar: clover tiers 0..4 (1.0x/1.2x/1.4x/1.8x/2.0x),
     // live success-rate preview, 6-star+ drop risk and star-protection insurance.
@@ -353,6 +355,11 @@ public:
                                   bool useInsurance, int rngSeedOrRoll,
                                   CardCraft4399Result* outResult = nullptr) const;
 
+    int GetCardMaxStar(const SaveData& save, const std::string& cardId) const;
+    bool SetCardStar(SaveData& save, const std::string& cardId,
+                     int targetStar, const DataCatalog& catalog) const;
+    bool SetCardShape(SaveData& save, const std::string& cardId,
+                      int targetShape, const DataCatalog& catalog) const;
     bool EvolveCardShape(SaveData& save, const std::string& cardId,
                          int targetShape, const DataCatalog& catalog) const;
     bool SetCardSkillLevel(SaveData& save, const std::string& cardId,
@@ -366,6 +373,8 @@ public:
     bool UnlockGem(SaveData& save, const std::string& gemId, int initialLevel = 0) const;
     bool IsGemUnlocked(const SaveData& save, const std::string& gemId) const;
     int GetGemLevel(const SaveData& save, const std::string& gemId) const;
+    int GetGemMaxLevel(const SaveData& save, const std::string& gemId) const;
+    bool SetGemLevel(SaveData& save, const std::string& gemId, int targetLevel) const;
     void AddGemStock(SaveData& save, const std::string& gemId, int level, int count = 1) const;
     int GetGemStock(const SaveData& save, const std::string& gemId, int level) const;
 
@@ -373,7 +382,8 @@ public:
     bool CraftGem(SaveData& save, const std::string& gemOrMaterialId) const;
     bool CraftGem(SaveData& save, const std::string& gemId, int sourceLevel) const;
     // Upgrades gem level using crystals/gold up to gem's maxLevel (10 or 15)
-    bool UpgradeGem(SaveData& save, const std::string& gemId, bool requireCrystals = false) const;
+    bool CanUpgradeGem(const SaveData& save, const std::string& gemId, bool requireCrystals = true) const;
+    bool UpgradeGem(SaveData& save, const std::string& gemId, bool requireCrystals = true) const;
 
     // Equip gem or attire on a card (supports both numeric ID and string ID)
     bool EquipCardGem(SaveData& save, const std::string& cardId, int gemNumericId) const;
@@ -399,7 +409,8 @@ public:
     bool EquipPlayerAttire(SaveData& save, const std::string& attireId) const;
     std::string GetEquippedPlayerAttire(const SaveData& save) const;
 
-    // 6. Cookbooks (30 recipes across 3 tiers, up to 3 equipped per tier)
+    // 6. Cookbooks (30 recipes across 3 tiers, up to 2 fragment-unlocked slots per tier)
+    int GetUnlockedCookbookSlots(const SaveData& save, int rank) const;
     bool IsCookbookEquipped(const SaveData& save, const std::string& cookbookId) const;
     bool EquipCookbook(SaveData& save, const std::string& cookbookId) const;
     bool UnequipCookbook(SaveData& save, const std::string& cookbookId) const;
@@ -482,6 +493,11 @@ public:
     void SetConfigInt(SaveData& save, const std::string& key, int value) const;
     float GetConfigFloat(const SaveData& save, const std::string& key, float defaultVal = 0.0f) const;
     void SetConfigFloat(SaveData& save, const std::string& key, float value) const;
+
+    // Global config.json decoupled from per-slot save0..save4.json (preserves audio,
+    // difficulty 0..3, independent card/enemy HP bars, placement toggles, and ui_anim 0..2).
+    bool LoadGlobalConfig(const std::string& configPath, SaveData& targetSave) const;
+    bool SaveGlobalConfig(const std::string& configPath, const SaveData& sourceSave) const;
 
     void SaveCustomDeckSlot(SaveData& save, int slotIdx0to5,
                             const std::vector<std::string>& deck,

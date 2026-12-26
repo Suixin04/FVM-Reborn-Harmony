@@ -100,9 +100,19 @@ public:
 
     bool IsOpen() const { return activePanel_ != TownPanelKind::None; }
     TownPanelKind GetActivePanel() const { return activePanel_; }
+    float GetScrollY() const { return scrollY_; }
+    float GetScrollTargetY() const { return scrollTargetY_; }
+    bool IsCardEditMenuOpen() const { return cardEditMenuOpen_; }
+    bool IsGemEditMenuOpen() const { return gemEditMenuOpen_; }
+    size_t GetLabStageCount() const { return labStages_.size(); }
+    int GetUiAnimLevel() const;
+    float GetPanelAnimProgress() const { return panelAnimProgress_; }
+    bool IsClosingAnimating() const { return panelClosing_; }
+    float GetCurrentRenderAlpha() const { return animAlpha_; }
 
     bool IsHighFpsInterpEnabled() const;
     void SetHighFpsInterpChangedCallback(std::function<void(bool)> cb);
+    void SetResetSaveSlotCallback(std::function<void()> cb) { resetSaveSlotFn_ = std::move(cb); }
 
     // Returns true when a town modal is open (consumes frame input).
     bool Tick(const InputState& input, uint64_t appTick);
@@ -125,13 +135,34 @@ private:
         std::string id;
         std::string title;
         std::string subtitle;
+        std::string author;
+        std::string description;
         std::string rawJson;
         LevelConfig parsedCfg{};
         bool valid = false;
     };
 
-    // Shared UI primitives
+    // Shared UI primitives & GuiStack motion wrappers
     Rect SpriteBounds(const std::string& spriteName, float x, float y, float sx, float sy) const;
+    bool DrawSpr(const std::string& spriteName, int frameIndex, float x, float y,
+                 float scaleX = 1.0f, float scaleY = 1.0f, float rotationRad = 0.0f,
+                 ColorRGBA color = ColorRGBA::White(), float depth = 0.0f,
+                 ShaderMode shader = ShaderMode::Normal,
+                 float p0 = 0.0f, float p1 = 0.0f, float p2 = 0.0f, float p3 = 0.0f, float p4 = 0.0f);
+    bool DrawSprClippedH(const std::string& spriteName, int frameIndex, float x, float y,
+                         float scaleX, float scaleY, ColorRGBA color, float depth,
+                         float clipLeft, float clipRight);
+    bool DrawSprStretched(const std::string& spriteName, int frameIndex, float x, float y, float w, float h,
+                          ColorRGBA color = ColorRGBA::White(), float depth = 0.0f,
+                          ShaderMode shader = ShaderMode::Normal,
+                          float p0 = 0.0f, float p1 = 0.0f, float p2 = 0.0f, float p3 = 0.0f, float p4 = 0.0f);
+    void DrawTxtStyled(const std::string& utf8, float x, float y, double fontSizePx, uint32_t argbColor,
+                       double maxWidthPx, TextStyleSpec style, float depth,
+                       bool centerX = false, bool centerY = false);
+    void DrawTxtAligned(const std::string& utf8, float x, float y, double fontSizePx, uint32_t argbColor,
+                        double maxWidthPx, TextStyleSpec style, float originX, float originY, float depth);
+    void DrawCard(const std::string& cardId, int shape, int star, float cx, float cy,
+                  float scale, float depth, bool dimmed = false, bool selected = false, bool hovered = false);
     void DrawRoundedPanel(const Rect& r, uint32_t rgba, float radius, float depth);
     void DrawCommonButton(float cx, float cy, float scale, const std::string& label,
                           bool hovered, bool pressed, float depth, double fontSize = 20.0,
@@ -145,6 +176,19 @@ private:
                           float maxScrollY, bool& outSuppressedTap);
     void PlayClick(float vol = 0.80f);
     void NotifySaveChanged();
+    void ResetScrollState();
+    void RequestClose();
+    bool HandleInteractiveBack();
+    void TriggerTabSwitchAnim(int oldTab, int newTab);
+    void BeginTabContentAnim();
+    void EndTabContentAnim();
+    int QueryCardMaxStar(const std::string& cardId) const;
+    void RecordCardMaxStar(const std::string& cardId, int star);
+    int QueryGemMaxLevel(const std::string& gemId) const;
+    void RecordGemMaxLevel(const std::string& gemId, int level);
+    void OpenCardEditSubMenu(const std::string& cardId);
+    void OpenGemEditSubMenu(const std::string& gemId);
+    void DrawPackageStepButtons(float rowY, const InputState& input, float depth);
 
     // Per-panel logic & rendering
     void TickPackage(const InputState& input);
@@ -212,9 +256,22 @@ private:
     ConfigChangedFn configChangedFn_;
     std::function<void(bool)> highFpsInterpChangedFn_;
     UnlockAllSandboxFn unlockAllSandboxFn_;
+    std::function<void()> resetSaveSlotFn_;
 
     TownPanelKind activePanel_ = TownPanelKind::None;
     int openAnimTicks_ = 0;
+
+    // GuiStack panel_anim (0.28s open / 0.18s close +260px slide & fade) & tab pg_shift (13 frames, 60px)
+    bool panelClosing_ = false;
+    float panelAnimElapsed_ = 0.0f;
+    float panelAnimProgress_ = 1.0f;
+    int tabAnimTick_ = -1;
+    int tabAnimDir_ = 1;
+    float animShiftX_ = 0.0f;
+    float animShiftY_ = 0.0f;
+    float animAlpha_ = 1.0f;
+    float savedAnimShiftX_ = 0.0f;
+    float savedAnimAlpha_ = 1.0f;
 
     // Shared scroll / drag state
     float scrollY_ = 0.0f;
@@ -232,8 +289,20 @@ private:
     std::string selectedWeaponSlot_ = "main_weapon";
     int selectedGemSocket_ = 0; // 0..2 within selectedWeaponSlot_
     bool cardEditMenuOpen_ = false;
+    int cardEditStar_ = 0;
+    int cardEditMaxStar_ = 0;
+    int cardEditShape_ = 0;
+    int cardEditMaxShape_ = 0;
+    int cardEditSkill_ = 0;
+    int cardEditMaxSkill_ = 0;
+    bool gemEditMenuOpen_ = false;
+    int gemEditLevel_ = 0;
+    int gemEditMaxLevel_ = 0;
     bool cardAttireMenuOpen_ = false;
     int cardAttireIdx_ = 0;
+    int cardAttireFromIdx_ = 0;
+    int cardAttireAnimTick_ = -1;
+    int cardAttireAnimDir_ = 1;
     std::string cardAttirePendingId_;
 
     // Shop & CampShop state
@@ -245,17 +314,34 @@ private:
 
     // Stage 6A Config / Edit / Credits state
     int configTab_ = 0;         // 0=audio, 1=controls, 2=graphics, 3=game
+    int configKeybindPage_ = 0; // 0..2 (22 keybinds: Shovel + Card Slots 1..21)
+    int waitingKeybindIdx_ = -1; // -1=none, 0=Shovel, 1..21=Card Slots 1..21
     int configAudioDrag_ = 0;   // 0=none, 1=BGM, 2=SFX
     float configBgmBeforeMute_ = 0.85f;
     float configSfxBeforeMute_ = 0.85f;
+    int configVolIntroTick_ = -1;
+    bool configAnimDrag_ = false;
+    bool configAnimDragMoved_ = false;
+    float configAnimPressX_ = 0.0f;
+    float uiAnimKnobX_ = 879.0f;
+    float uiAnimKnobVel_ = 0.0f;
+    float uiAnimKnobSpd_ = 0.0f;
+    int diffAnimFrom_ = 1;
+    int diffAnimTick_ = -1;
+    int diffAnimDir_ = 1;
+
     int editAttireIdx_ = 0;
     int editAttireCount_ = 1;
+    int editAttireFromIdx_ = 0;
+    int editAttireAnimTick_ = -1;
+    int editAttireAnimDir_ = 1;
+    std::string editPendingName_;
+    std::string editPendingAttireId_;
+    bool editResetConfirmOpen_ = false;
 
-    // Craft House state
-    int craftTab_ = 0; // 0=Card Star & Evolution, 1=Gem & Material Synthesis
+    // Craft House state (100% deterministic upstream craft rules)
+    int craftTab_ = 0; // 0=Card Star Upgrade, 1=Gem Star Upgrade & Synthesis
     std::string selectedGemId_ = "attack_gem";
-    int craftCloverTier_ = 0; // 0=none 1.0x, 1..4 clover tier 1.2x/1.4x/1.8x/2.0x
-    bool craftInsuranceOn_ = false;
     std::string craftFeedbackMsg_;
     uint32_t craftFeedbackColor_ = 0xFFFFF5E2u;
 
@@ -271,11 +357,11 @@ private:
     // Info Island state
     int infoTab_ = 0; // 0=Cards (86), 1=Enemies & Bosses (125), 2=Levels (69)
     int infoSelectedIdx_ = 0;
-    int infoPreviewStar_ = 3;
+    int infoPreviewStar_ = 0;
     int infoPreviewShape_ = 0;
     int infoPreviewSkill_ = 0;
     bool infoEditMenuOpen_ = false;
-    int infoEditOrigStar_ = 3;
+    int infoEditOrigStar_ = 0;
     int infoEditOrigShape_ = 0;
     int infoEditOrigSkill_ = 0;
     std::string infoRewardLevelId_;

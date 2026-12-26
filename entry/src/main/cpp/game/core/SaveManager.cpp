@@ -913,6 +913,7 @@ bool ImportUpstreamPcSave(const JsonValue& parsed, SaveData& out) {
             if (!GetIntStrict(cv, "shape", c.shape)) return false;
             if (!GetIntStrict(cv, "max_shape", c.maxShape)) return false;
             if (!GetIntStrict(cv, "skill", c.skill)) return false;
+            c.maxShape = std::max(c.shape, c.maxShape);
             int maxLevel = 0;
             bool hasMaxLevel = false;
             if (const JsonValue* ml = cv.Find("max_level")) {
@@ -920,9 +921,10 @@ bool ImportUpstreamPcSave(const JsonValue& parsed, SaveData& out) {
                 maxLevel = static_cast<int>(ml->number);
                 hasMaxLevel = true;
             }
-            if (hasMaxLevel) {
-                d.pcMeta["pc_card_max_level:" + c.id] = std::to_string(maxLevel);
-            }
+            const int effMaxStar = std::max(c.star, hasMaxLevel ? maxLevel : c.star);
+            d.pcMeta["pc_card_max_level:" + c.id] = std::to_string(effMaxStar);
+            d.materials["unlocked_star:" + c.id] = effMaxStar;
+            d.materials["unlocked_shape:" + c.id] = c.maxShape;
             d.materials["pc_card_skill:" + c.id] = c.skill;
             d.cards.push_back(std::move(c));
         }
@@ -1059,9 +1061,10 @@ bool ImportUpstreamPcSave(const JsonValue& parsed, SaveData& out) {
             int maxLevel = 0;
             if (!GetIntStrict(e, "level", level)) return false;
             if (!GetIntStrict(e, "max_level", maxLevel)) return false;
-            (void)maxLevel;
+            const int effMaxLevel = std::max(level, maxLevel);
             d.settings["gem:" + idv->str] = true;
             d.materials["gem_lv:" + idv->str] = level;
+            d.materials["gem_max_lv:" + idv->str] = effMaxLevel;
         }
         d.pcMeta["pc_unlocked_gems_json"] = SerializeJson(*gems);
     }
@@ -1104,7 +1107,7 @@ bool ImportUpstreamPcSave(const JsonValue& parsed, SaveData& out) {
                     gemNumId = GemNumericId(gems[static_cast<size_t>(i)]);
                 }
                 d.materials["equip_gem_n:" + slot + ":" + std::to_string(i)] = gemNumId;
-                if (i == 0) {
+                if (firstGem == 0 && gemNumId > 0) {
                     firstGem = gemNumId;
                 }
             }
@@ -1176,8 +1179,10 @@ bool ImportUpstreamPcSave(const JsonValue& parsed, SaveData& out) {
             if (idv == nullptr || idv->type != JsonValue::Type::String) {
                 return false;
             }
+            std::string taskState;
             if (const JsonValue* st = e.Find("state")) {
                 if (st->type != JsonValue::Type::String) return false;
+                taskState = st->str;
             }
             if (const JsonValue* pr = e.Find("progress")) {
                 if (pr->type != JsonValue::Type::Array) return false;
@@ -1186,6 +1191,15 @@ bool ImportUpstreamPcSave(const JsonValue& parsed, SaveData& out) {
                 }
             }
             d.settings["task_unlocked:" + idv->str] = true;
+            if (taskState == "claimed") {
+                d.settings["task_claimed:" + idv->str] = true;
+                d.settings["task_viewed:" + idv->str] = true;
+            } else if (taskState == "completed") {
+                d.settings["task_completed:" + idv->str] = true;
+                d.settings["task_viewed:" + idv->str] = true;
+            } else if (taskState == "in_progress") {
+                d.settings["task_viewed:" + idv->str] = true;
+            }
         }
         d.pcMeta["pc_tasks_json"] = SerializeJson(*tasks);
     }
@@ -1197,6 +1211,7 @@ bool ImportUpstreamPcSave(const JsonValue& parsed, SaveData& out) {
             if (e.type != JsonValue::Type::String) {
                 return false;
             }
+            d.settings["task_unlocked:" + e.str] = true;
             d.settings["task_claimed:" + e.str] = true;
         }
         d.pcMeta["pc_completed_tasks_json"] = SerializeJson(*ctasks);
@@ -1514,7 +1529,8 @@ bool WriteJsonAtomically(const std::string& path, const std::string& json, std::
 }
 
 bool IsSyntheticMaterialKey(const std::string& key) {
-    if (key == "max_deck_slots" || key == "equip_player_attire") {
+    if (key == "max_deck_slots" || key == "equip_player_attire" ||
+        key == "max_card_level" || key == "max_gem_level") {
         return true;
     }
     static const char* const kPrefixes[] = {
@@ -1523,8 +1539,10 @@ bool IsSyntheticMaterialKey(const std::string& key) {
         "equip_gem:",
         "equip_gem_n:",
         "gem_lv:",
+        "gem_max_lv:",
         "gem_stock:",
         "unlocked_shape:",
+        "unlocked_star:",
         "weapon:",
         "attire:",
         "stats_recorded:",
@@ -1785,23 +1803,30 @@ std::string SaveManager::SerializeUpstreamV19(const SaveData& data) {
                 }
             }
         }
+        int rawMaxLevel = 0;
+        if (fromRaw) {
+            if (const JsonValue* rml = entry.Find("max_level"); rml && rml->type == JsonValue::Type::Number) {
+                rawMaxLevel = static_cast<int>(rml->number);
+            }
+        }
+        int metaMaxLevel = 0;
+        if (auto it = data.pcMeta.find("pc_card_max_level:" + c.id); it != data.pcMeta.end()) {
+            char* end = nullptr;
+            const long v = std::strtol(it->second.c_str(), &end, 10);
+            if (end != nullptr && *end == '\0' && !it->second.empty()) {
+                metaMaxLevel = static_cast<int>(v);
+            }
+        }
+        const int matMaxLevel = MapIntOr(data.materials, "unlocked_star:" + c.id, 0);
+        const int effMaxLevel = std::max({c.star, rawMaxLevel, metaMaxLevel, matMaxLevel});
+        const int effMaxShape = std::max({c.shape, c.maxShape, MapIntOr(data.materials, "unlocked_shape:" + c.id, 0)});
+
         SetKey(entry, "id", MakeString(c.id));
         SetKey(entry, "level", MakeNumber(static_cast<double>(c.star)));
         SetKey(entry, "shape", MakeNumber(static_cast<double>(c.shape)));
         SetKey(entry, "skill", MakeNumber(static_cast<double>(c.skill)));
-        bool hasRawMaxLevel = fromRaw && entry.Find("max_level") != nullptr;
-        if (!hasRawMaxLevel) {
-            int maxLevel = c.star;
-            if (auto it = data.pcMeta.find("pc_card_max_level:" + c.id); it != data.pcMeta.end()) {
-                char* end = nullptr;
-                const long v = std::strtol(it->second.c_str(), &end, 10);
-                if (end != nullptr && *end == '\0' && !it->second.empty()) {
-                    maxLevel = static_cast<int>(v);
-                }
-            }
-            SetKey(entry, "max_level", MakeNumber(static_cast<double>(maxLevel)));
-        }
-        SetKey(entry, "max_shape", MakeNumber(static_cast<double>(c.maxShape)));
+        SetKey(entry, "max_level", MakeNumber(static_cast<double>(effMaxLevel)));
+        SetKey(entry, "max_shape", MakeNumber(static_cast<double>(effMaxShape)));
         cardsArr.arr.push_back(std::move(entry));
     }
     SetKey(root, "unlocked_cards", std::move(cardsArr));
@@ -1894,18 +1919,26 @@ std::string SaveManager::SerializeUpstreamV19(const SaveData& data) {
     }
     {
         int maxCardLevel = 0;
-        if (MetaInt(data, "pc_item_max_card_level", maxCardLevel)) {
-            SetKey(ui, "max_card_level", MakeNumber(static_cast<double>(maxCardLevel)));
-        } else if (ui.Find("max_card_level") == nullptr) {
-            SetKey(ui, "max_card_level", MakeNumber(0));
+        if (MapHas(data.materials, "max_card_level")) {
+            maxCardLevel = MapIntOr(data.materials, "max_card_level", 0);
+        } else if (MetaInt(data, "pc_item_max_card_level", maxCardLevel)) {
+            // Preserves exact reset_file 0 or imported max_card_level (e.g. 16 / 13).
+        } else if (const JsonValue* rawMcl = ui.Find("max_card_level");
+                   rawMcl && rawMcl->type == JsonValue::Type::Number) {
+            maxCardLevel = static_cast<int>(rawMcl->number);
         }
+        SetKey(ui, "max_card_level", MakeNumber(static_cast<double>(maxCardLevel)));
         SetKey(ui, "max_skill_level", MakeNumber(static_cast<double>(data.maxSkillLevel)));
         int maxGemLevel = 0;
-        if (MetaInt(data, "pc_item_max_gem_level", maxGemLevel)) {
-            SetKey(ui, "max_gem_level", MakeNumber(static_cast<double>(maxGemLevel)));
-        } else if (ui.Find("max_gem_level") == nullptr) {
-            SetKey(ui, "max_gem_level", MakeNumber(0));
+        if (MapHas(data.materials, "max_gem_level")) {
+            maxGemLevel = MapIntOr(data.materials, "max_gem_level", 0);
+        } else if (MetaInt(data, "pc_item_max_gem_level", maxGemLevel)) {
+            // Preserves exact reset_file 0 or imported max_gem_level (e.g. 15 / 10).
+        } else if (const JsonValue* rawMgl = ui.Find("max_gem_level");
+                   rawMgl && rawMgl->type == JsonValue::Type::Number) {
+            maxGemLevel = static_cast<int>(rawMgl->number);
         }
+        SetKey(ui, "max_gem_level", MakeNumber(static_cast<double>(maxGemLevel)));
         int maxSlot = 5;
         if (MapHas(data.materials, "max_deck_slots")) {
             maxSlot = MapIntOr(data.materials, "max_deck_slots", 5);
@@ -2014,12 +2047,15 @@ std::string SaveManager::SerializeUpstreamV19(const SaveData& data) {
         if (rawEntry != nullptr && rawEntry->type == JsonValue::Type::Object) {
             entry = *rawEntry;
         }
+        int rawMaxGemLv = 0;
+        if (const JsonValue* rml = entry.Find("max_level"); rml && rml->type == JsonValue::Type::Number) {
+            rawMaxGemLv = static_cast<int>(rml->number);
+        }
         SetKey(entry, "id", MakeString(id));
         const int level = MapIntOr(data.materials, "gem_lv:" + id, 0);
+        const int effMaxGemLv = std::max({level, rawMaxGemLv, MapIntOr(data.materials, "gem_max_lv:" + id, 0)});
         SetKey(entry, "level", MakeNumber(static_cast<double>(level)));
-        if (entry.Find("max_level") == nullptr) {
-            SetKey(entry, "max_level", MakeNumber(0));
-        }
+        SetKey(entry, "max_level", MakeNumber(static_cast<double>(effMaxGemLv)));
         gemsArr.arr.push_back(std::move(entry));
     };
     if (hasRawGems) {
@@ -2064,13 +2100,18 @@ std::string SaveManager::SerializeUpstreamV19(const SaveData& data) {
                 weaponId = wid;
             }
         }
-        if (weaponId.empty() && slot == "main_weapon" && !data.equippedWeapon.empty()) {
+        if (weaponId.empty() && slot == "main_weapon" && !data.equippedWeapon.empty() &&
+            !MapHas(data.materials, "equip_slot:main_weapon")) {
             weaponId = data.equippedWeapon;
         }
         JsonValue gems = MakeArray();
+        bool hasExplicitSlotKeys = false;
         for (int i = 0; i < 3; ++i) {
-            const int gid = MapIntOr(
-                data.materials, "equip_gem_n:" + slot + ":" + std::to_string(i), 0);
+            const std::string slotKey = "equip_gem_n:" + slot + ":" + std::to_string(i);
+            if (MapHas(data.materials, slotKey)) {
+                hasExplicitSlotKeys = true;
+            }
+            const int gid = MapIntOr(data.materials, slotKey, 0);
             if (gid > 0) {
                 const char* gemId = GemIdByNumeric(gid);
                 if (gemId != nullptr && *gemId != '\0') {
@@ -2078,7 +2119,7 @@ std::string SaveManager::SerializeUpstreamV19(const SaveData& data) {
                 }
             }
         }
-        if (gems.arr.empty()) {
+        if (gems.arr.empty() && !hasExplicitSlotKeys) {
             const int firstGem = MapIntOr(data.materials, "equip_gem:" + slot, 0);
             if (firstGem > 0) {
                 const char* gemId = GemIdByNumeric(firstGem);
@@ -2152,15 +2193,29 @@ std::string SaveManager::SerializeUpstreamV19(const SaveData& data) {
         LoadMetaJson(data, "pc_tasks_json", rawTasks) &&
         rawTasks.type == JsonValue::Type::Array;
     std::vector<std::string> taskIdsAdded;
+    auto resolveTaskState = [&](const std::string& id, const std::string& fallback) -> std::string {
+        if (SettingOr(data, "task_claimed:" + id, false)) return "claimed";
+        if (SettingOr(data, "task_completed:" + id, false)) return "completed";
+        if (SettingOr(data, "task_viewed:" + id, false)) {
+            return (fallback == "completed" || fallback == "claimed") ? fallback : "in_progress";
+        }
+        return fallback.empty() ? "new" : fallback;
+    };
     if (hasRawTasks) {
         for (const auto& t : rawTasks.arr) {
-            if (t.type == JsonValue::Type::Object) {
-                const JsonValue* idv = t.Find("id");
+            JsonValue entry = t;
+            if (entry.type == JsonValue::Type::Object) {
+                const JsonValue* idv = entry.Find("id");
                 if (idv != nullptr && idv->type == JsonValue::Type::String) {
                     taskIdsAdded.push_back(idv->str);
+                    std::string rawState = "new";
+                    if (const JsonValue* st = entry.Find("state"); st && st->type == JsonValue::Type::String) {
+                        rawState = st->str;
+                    }
+                    SetKey(entry, "state", MakeString(resolveTaskState(idv->str, rawState)));
                 }
             }
-            tasksArr.arr.push_back(t);
+            tasksArr.arr.push_back(std::move(entry));
         }
     }
     {
@@ -2170,7 +2225,6 @@ std::string SaveManager::SerializeUpstreamV19(const SaveData& data) {
             if (!kv.second) continue;
             if (kv.first.compare(0, kPrefix.size(), kPrefix) != 0) continue;
             const std::string id = kv.first.substr(kPrefix.size());
-            if (SettingOr(data, "task_claimed:" + id, false)) continue;
             if (std::find(taskIdsAdded.begin(), taskIdsAdded.end(), id) != taskIdsAdded.end()) continue;
             unlockedTasks.push_back(id);
         }
@@ -2181,7 +2235,7 @@ std::string SaveManager::SerializeUpstreamV19(const SaveData& data) {
             JsonValue progress = MakeArray();
             progress.arr.push_back(MakeNumber(0));
             SetKey(entry, "progress", std::move(progress));
-            SetKey(entry, "state", MakeString("new"));
+            SetKey(entry, "state", MakeString(resolveTaskState(id, "new")));
             tasksArr.arr.push_back(std::move(entry));
             taskIdsAdded.push_back(id);
         }

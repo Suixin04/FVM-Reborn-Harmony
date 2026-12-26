@@ -3,6 +3,7 @@
 #include "game/core/BattleEventBus.h"
 #include "game/core/BattleWorld.h"
 #include "game/core/BehaviorRegistry.h"
+#include "game/systems/SpriteAnimSystem.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,14 +19,104 @@ namespace fvm {
 
 namespace {
 
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kDegToRad = kPi / 180.0f;
 constexpr float kSeaSaltFlashSpeed = 5.0f;
 constexpr int kIceCreamLargeCooldown = 480;
 constexpr int kIceCreamAttackAnim = 7;
 constexpr int kIceCreamFlashSpeed = 5;
 
-bool IsThrowTargetable(const EnemyBase& e) {
-    // Lobbed pult targeting (upstream "lob" target class): normal + diver are valid.
-    return e.feature == TargetFeature::Land || e.feature == TargetFeature::Water;
+bool IsStealthedGhost(const BattleWorld& world, const EnemyBase& e) {
+    if (e.enemyId != "ghost_mouse") {
+        return false;
+    }
+    const GridCoord eg = world.WorldToGrid(e.x, e.y);
+    const int er = eg.valid ? eg.row : e.gridRow;
+    const int ec = eg.valid ? eg.col : e.gridCol;
+    int minDis = 10;
+    for (const auto& up : world.GetCards()) {
+        const CardBase* c = up.get();
+        if (!c || !c->alive || c->hp <= 0.0f) {
+            continue;
+        }
+        const int dis = std::abs(c->gridRow - er) + std::abs(c->gridCol - ec);
+        if (c->cardId == "oil_lamp") {
+            minDis = std::min(minDis, (c->shape >= 1) ? 0 : dis);
+        } else if (c->cardId == "brazier" || c->cardId == "brazier_taurus") {
+            if (dis == 0) {
+                minDis = std::min(minDis, 1);
+            } else if (dis == 1) {
+                minDis = std::min(minDis, 4);
+            }
+        }
+    }
+    return minDis > 2;
+}
+
+bool IsSlowdownImmuneEnemy(const EnemyBase& e) {
+    const std::string& id = e.enemyId;
+    return id == "garbage_track_mouse" ||
+           id == "snail_mouse" ||
+           id == "suv_mouse" ||
+           id == "trojan_horse" ||
+           id == "aircraft_carrier" ||
+           id == "undersea_submarine" ||
+           id == "undersea_submarine_1" ||
+           id == "undersea_submarine_2" ||
+           id == "dragon_boat_mouse" ||
+           id == "flagship_mouse" ||
+           id == "rowboat_mouse" ||
+           id == "electric_jellyfish_bullet" ||
+           id == "jellyfish_bullet" ||
+           id == "irritable_jack_fire_mouse" ||
+           id == "mermaid_mary_wave" ||
+           id == "mermaid_wave" ||
+           id == "pharaoh_scarab" ||
+           id == "war_god_duck" ||
+           id == "war_god_soldier" ||
+           id == "war_god_wood" ||
+           id == "xiaoming_text" ||
+           id == "angelababy_diamond" ||
+           id == "barrier" ||
+           id == "pharaoh_coffin" ||
+           id == "snow_giant_mouse_grave" ||
+           id == "ice_giant_mouse_ice_spike" ||
+           id == "ice_giant_mouse_ice_barrier" ||
+           id == "beverage_skill_1_bullet" ||
+           id == "pete_spike" ||
+           id == "hot_vajra_spike";
+}
+
+bool IsFreezeStunImmuneEnemy(const EnemyBase& e) {
+    if (e.isBoss || IsSlowdownImmuneEnemy(e)) {
+        return true;
+    }
+    const std::string& id = e.enemyId;
+    return id == "baron_bats" ||
+           id == "captain_rainbow" ||
+           id == "iron_man" ||
+           id == "ice_residue_ball" ||
+           id == "messenger_mace" ||
+           id == "messenger_poop" ||
+           id == "pete_claw" ||
+           id == "travel_record_moon" ||
+           id == "snowball_mouse_ball" ||
+           id == "irritable_jack_rock";
+}
+
+bool IsThrowTargetable(const BattleWorld& world, const EnemyBase& e) {
+    // Lobbed pult targeting (upstream "throw"/"lob" target class): land, surface water, and submerged diver are valid.
+    if (e.feature == TargetFeature::Air ||
+        e.feature == TargetFeature::Underground ||
+        e.state == EnemyState::Dig) {
+        return false;
+    }
+    if (IsStealthedGhost(world, e)) {
+        return false;
+    }
+    return e.feature == TargetFeature::Land ||
+           e.feature == TargetFeature::Water ||
+           e.feature == TargetFeature::Underwater;
 }
 
 std::string ShapeSprite(const char* base, int shape) {
@@ -107,7 +198,7 @@ private:
         }
 
         const std::string fx = ShapeSprite("spr_sea_salt_explode", shape);
-        BattleEventBus::Instance().EmitVfx(fx, x, y, 1.8f, 36);
+        BattleEventBus::Instance().EmitVfx(fx, x, y, 1.8f, 30);
     }
 
     int idleAnim_ = 8;
@@ -195,6 +286,7 @@ public:
         } else {
             spriteName = ShapeSprite("spr_ice_cream_pult_bullet", shape_);
         }
+        SpriteAnimSystem::SetBulletVisualTransform(id, -45.0f * kDegToRad, 1.0f, 1.0f);
     }
 
     void OnStep(BattleWorld& world) override {
@@ -202,6 +294,9 @@ public:
             return;
         }
         ++timer;
+        // Upstream obj_icecreampult_bullet: image_angle = 45; image_angle -= 2 per tick.
+        const float gmlAngle = 45.0f - 2.0f * static_cast<float>(timer);
+        SpriteAnimSystem::SetBulletVisualTransform(id, -gmlAngle * kDegToRad, 1.0f, 1.0f);
 
         // Parabolic flight: x += move_speed; y -= cvspeed; cvspeed -= cgravity.
         x += horizSpeed_;
@@ -235,7 +330,7 @@ public:
             if (!e || !e->alive || e->hp <= 0.0f) {
                 continue;
             }
-            if (e->gridRow != row || !IsThrowTargetable(*e)) {
+            if (e->gridRow != row || !IsThrowTargetable(world, *e)) {
                 continue;
             }
             if (std::fabs(x - e->x) <= 48.0f) {
@@ -276,7 +371,7 @@ private:
             if (!e || !e->alive || e->hp <= 0.0f) {
                 continue;
             }
-            if (!IsThrowTargetable(*e)) {
+            if (!IsThrowTargetable(world, *e)) {
                 continue;
             }
             // 100% original atk splash in the same row, excluding direct target.
@@ -285,14 +380,18 @@ private:
                 std::abs(e->gridRow - impactRow) <= 0) {
                 e->OnTakeDamage(world, originalDamage_, DamageType::Lobbed);
             }
-            // Freeze + chill includes the direct target and splash targets.
+            // Freeze + chill includes the direct target and splash targets (skipping control-immune units).
             if (e->alive && e->hp > 0.0f &&
                 std::fabs(e->x - impactX) < freezeHalf &&
                 std::abs(e->gridRow - impactRow) <= freezeRowTol) {
-                e->frozenTimer = std::max(e->frozenTimer, freezeFrames);
-                e->iceTimer = std::max(e->iceTimer, kSlowFrames);
-                e->isFrozen = true;
-                e->isSlowdown = true;
+                if (!IsFreezeStunImmuneEnemy(*e)) {
+                    e->frozenTimer = std::max(e->frozenTimer, freezeFrames);
+                    e->isFrozen = true;
+                }
+                if (!IsSlowdownImmuneEnemy(*e)) {
+                    e->iceTimer = std::max(e->iceTimer, kSlowFrames);
+                    e->isSlowdown = true;
+                }
             }
         }
     }
@@ -322,7 +421,7 @@ public:
         isSlowdown = false;
         isFrozen = false;
         largeBulletTimer_ = kIceCreamLargeCooldown;
-        shotTimer_ = 0;
+        attackTimer = 0;
     }
 
     void OnStep(BattleWorld& world) override {
@@ -337,33 +436,63 @@ public:
         if (largeBulletTimer_ < kIceCreamLargeCooldown) {
             ++largeBulletTimer_;
         }
+        const int savedOriginCycle = originCycle;
+        const int savedCycle = cycle;
+        const int savedAttackTimer = attackTimer;
+        const CardState savedState = state;
+        originCycle = 0;
+        cycle = 0;
         CardBase::OnStep(world);
+        originCycle = savedOriginCycle;
+        cycle = (savedOriginCycle > 0) ? savedOriginCycle : savedCycle;
+        attackTimer = savedAttackTimer;
+        iceTimer = 0;
+        frozenTimer = 0;
+        isSlowdown = false;
+        isFrozen = false;
         if (!alive || hp <= 0.0f) {
             return;
         }
-        if (state == CardState::Sleep || isMedusaStatue) {
-            shotTimer_ = 0;
+        if (state != CardState::Sleep && state != CardState::Awake &&
+            savedState != CardState::Sleep && savedState != CardState::Awake) {
+            state = savedState;
+        }
+        if (state == CardState::Sleep || state == CardState::Awake || isMedusaStatue) {
+            attackTimer = 0;
+            firedInCycle_ = false;
             return;
         }
 
         EnemyBase* target = FindTarget(world);
         if (target == nullptr) {
-            shotTimer_ = 0;
-            if (state == CardState::Attack) {
-                state = CardState::Idle;
-            }
+            attackTimer = 0;
+            firedInCycle_ = false;
+            state = CardState::Idle;
             return;
         }
-        if (shotTimer_ <= cycle - kIceCreamAttackAnim * kIceCreamFlashSpeed) {
-            ++shotTimer_;
-        } else if (shotTimer_ == cycle - 10) {
-            Fire(world, *target);
-            ++shotTimer_;
-        } else if (shotTimer_ <= cycle) {
-            ++shotTimer_;
-            state = CardState::Attack;
+        const int windup = kIceCreamAttackAnim * kIceCreamFlashSpeed;
+        const int effCycle = std::max(windup + 1, cycle);
+        if (attackTimer < effCycle - windup) {
+            ++attackTimer;
+            firedInCycle_ = false;
+            state = CardState::Idle;
+        } else if (attackTimer < effCycle) {
+            if (state != CardState::Attack) {
+                state = CardState::Attack;
+                SpriteAnimSystem::NotifyCardAttack(
+                    id, (largeBulletTimer_ >= kIceCreamLargeCooldown) ? 1 : 0);
+            }
+            ++attackTimer;
+            if (!firedInCycle_ && attackTimer >= effCycle - 10) {
+                firedInCycle_ = true;
+                Fire(world, *target);
+            }
         } else {
-            shotTimer_ = 0;
+            if (!firedInCycle_) {
+                Fire(world, *target);
+            }
+            attackTimer = 0;
+            firedInCycle_ = false;
             state = CardState::Idle;
         }
     }
@@ -384,7 +513,7 @@ private:
             if (e->gridCol < gridCol || e->gridCol > maxCol) {
                 continue;
             }
-            if (!IsThrowTargetable(*e)) {
+            if (!IsThrowTargetable(world, *e)) {
                 continue;
             }
             const int dist = e->gridCol - gridCol;
@@ -400,7 +529,8 @@ private:
         const float baseAtk = (atk > 0.0f) ? atk : 20.0f;
         const bool isLarge = largeBulletTimer_ >= kIceCreamLargeCooldown;
         const float bx = x + 20.0f;
-        const float by = y - 125.0f;
+        // Upstream obj_ice_cream_pult/Other_11.gml: (x + 20, drawY - 125); drawY = y + 22 -> y - 103.
+        const float by = y - 103.0f;
 
         const float distanceX = target.x - bx;
         const float flightTime =
@@ -421,7 +551,7 @@ private:
         g_pendingIceCreamBullet.horizSpeed = horizSpeed;
         g_pendingIceCreamBullet.cvSpeed = cvSpeed;
         g_pendingIceCreamBullet.gravity = gravity;
-        g_pendingIceCreamBullet.throwerY = y;
+        g_pendingIceCreamBullet.throwerY = y + 22.0f;
         g_pendingIceCreamBullet.targetEnemyId = target.id;
         g_pendingIceCreamBullet.hasTarget = true;
 
@@ -436,7 +566,7 @@ private:
     }
 
     int largeBulletTimer_ = kIceCreamLargeCooldown;
-    int shotTimer_ = 0;
+    bool firedInCycle_ = false;
 };
 
 } // namespace

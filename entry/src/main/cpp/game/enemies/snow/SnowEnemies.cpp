@@ -3,6 +3,7 @@
 #include "game/core/BattleEventBus.h"
 #include "game/core/BattleWorld.h"
 #include "game/core/BehaviorRegistry.h"
+#include "game/systems/SpriteAnimSystem.h"
 
 #include <algorithm>
 #include <cmath>
@@ -304,8 +305,11 @@ private:
     void DropHelmet() {
         armorDropped_ = true;
         spriteName = "spr_snow_football_fan_mouse";
-        BattleEventBus::Instance().EmitVfx("spr_football_helmet", x - 25.0f, y - 175.0f,
-                                           1.8f, 20);
+        SpriteAnimSystem::SpawnArmorDropVisual("spr_football_helmet", 0,
+                                               x - 25.0f, y - 135.0f, y - 8.0f,
+                                               gridRow, false, false,
+                                               3.8f, -6.5f, 0.8f);
+        BattleEventBus::Instance().EmitSfx("snd_hit1", 0.7f);
     }
 
     bool armorDropped_ = false;
@@ -335,6 +339,7 @@ public:
         spriteName = "spr_skiing_mouse_skate";
         skipped_ = false;
         jumpActive_ = false;
+        jumpTimer_ = 0;
         state = EnemyState::Normal;
     }
 
@@ -357,6 +362,7 @@ public:
             if (!blocked) {
                 state = EnemyState::Acting;
                 jumpActive_ = true;
+                jumpTimer_ = 0;
                 timer = 0;
                 attackTimer = 0;
                 targetCardId = kInvalidEntityId;
@@ -367,10 +373,12 @@ public:
             if (state != EnemyState::Acting) {
                 jumpActive_ = false;
             } else {
-                x -= 1.8f * (isSlowdown ? 0.5f : 1.0f);
-                if (timer >= 10 * 6) {
+                ++jumpTimer_;
+                x = std::max(kGridOffsetX - 45.0f, x - 1.8f * (isSlowdown ? 0.5f : 1.0f));
+                if (jumpTimer_ >= 10 * (isSlowdown ? 12 : 6)) {
                     skipped_ = true;
                     jumpActive_ = false;
+                    jumpTimer_ = 0;
                     moveSpeed = 0.3f;
                     attackTimer = 0;
                     timer = 0;
@@ -389,6 +397,7 @@ public:
 private:
     bool skipped_ = false;
     bool jumpActive_ = false;
+    int jumpTimer_ = 0;
 };
 
 // ============================================================================
@@ -581,7 +590,7 @@ public:
                 c->isSlowdown = true;
             }
             BattleEventBus::Instance().EmitVfx("spr_snow_balloon_mouse_bullet_effect",
-                                               x, y - 25.0f, 1.8f, 20);
+                                               x, y - 25.0f, 1.8f, 25);
             alive = false;
         }
     }
@@ -653,6 +662,7 @@ public:
         moveSpeed = horizSpeed_;
         vx = 0.0f;
         vy = 0.0f;
+        SpriteAnimSystem::SetBulletVisualTransform(id, -60.0f * (kPi / 180.0f), 1.0f, 1.0f);
     }
 
     void OnStep(BattleWorld& world) override {
@@ -665,12 +675,14 @@ public:
         x += horizSpeed_;
         y -= cvSpeed_;
         cvSpeed_ -= gravity_;
+        SpriteAnimSystem::SetBulletVisualTransform(
+            id, -(60.0f + 5.0f * static_cast<float>(timer)) * (kPi / 180.0f), 1.0f, 1.0f);
         if (std::fabs(x - targetX_) <= 10.0f) {
             if (CardBase* target = PickShovelOrderCard(world, targetCol_, row)) {
                 target->OnDamaged(world, damage);
             }
             BattleEventBus::Instance().EmitVfx("spr_ice_egg_pisces_bullet_effect", x, y,
-                                               1.8f, 20);
+                                               1.8f, 50);
             alive = false;
         }
     }
@@ -696,7 +708,7 @@ public:
         enemyId = "ice_cart_mouse";
         moveSpeed = 0.6f;
         atk = 2000.0f;
-        atkCycle = 300;
+        atkCycle = 1;
         attackRange = 90.0f;
         ashProof = false;
         specialAsh = true;
@@ -708,26 +720,21 @@ public:
         attackTimer = 0;
         animTimer_ = 0;
         targetCol_ = -1;
+        bombarding_ = false;
     }
 
     void OnStep(BattleWorld& world) override {
         if (!alive || world.IsPaused()) return;
-        TickBasicStatuses(*this);
         if (hp <= 0.0f) {
+            bombarding_ = false;
             spriteName = "spr_ice_cart_mouse";
-            state = EnemyState::Dead;
-            timer = 0;
-            targetCardId = kInvalidEntityId;
+            EnemyBase::OnStep(world);
             return;
         }
-        if (isFrozen || isStun || isScare) return;
 
         const GridCoord gc = world.WorldToGrid(x, y);
         gridCol = gc.col;
         gridRow = gc.row;
-        const int flashSpeed = isSlowdown ? 12 : 6;
-        const float currentMoveSpeed = isSlowdown ? moveSpeed * 0.5f : moveSpeed;
-        const int currentCycle = isSlowdown ? 600 : 300;
         const int cols = world.GetCols();
 
         auto findTargetInCol = [&](int col) -> bool {
@@ -741,36 +748,50 @@ public:
             return false;
         };
 
-        if (state != EnemyState::Dead && state != EnemyState::Acting &&
-            state != EnemyState::Appear) {
+        if (state == EnemyState::Appear) {
+            TickBasicStatuses(*this);
+            if (isFrozen || isStun || isScare) return;
+            const float currentMoveSpeed = isSlowdown ? moveSpeed * 0.5f : moveSpeed;
+            ++animTimer_;
+            x -= currentMoveSpeed;
+            if (x <= world.GridToWorld(9, gridRow).x) {
+                animTimer_ = 0;
+                spriteName = "spr_ice_cart_mouse";
+                state = EnemyState::Normal;
+            }
+            const GridCoord after = world.WorldToGrid(x, y);
+            if (after.valid) {
+                gridCol = after.col;
+                gridRow = after.row;
+            }
+            return;
+        }
+
+        if (!bombarding_) {
             targetCol_ = -1;
             const int targetRange = ClampI(gridCol, 0, std::max(0, cols - 1));
             for (int i = 0; i < targetRange; ++i) {
                 if (findTargetInCol(i)) {
                     targetCol_ = i;
                     attackTimer = 0;
-                    state = EnemyState::Acting;
+                    animTimer_ = 0;
+                    bombarding_ = true;
+                    state = EnemyState::Idle;
+                    spriteName = "spr_ice_cart_mouse";
                     break;
                 }
             }
         }
 
-        if (state == EnemyState::Appear) {
-            if (hp > 0.0f) {
-                ++animTimer_;
-                x -= currentMoveSpeed;
-                if (x <= world.GridToWorld(9, gridRow).x) {
-                    animTimer_ = 0;
-                    spriteName = "spr_ice_cart_mouse";
-                    state = EnemyState::Normal;
-                }
-            }
-        }
-
-        if (state == EnemyState::Acting) {
+        if (bombarding_) {
+            TickBasicStatuses(*this);
+            if (isFrozen || isStun || isScare) return;
+            const int flashSpeed = isSlowdown ? 12 : 6;
+            const int currentCycle = isSlowdown ? 600 : 300;
             bool found = false;
             targetCol_ = -1;
-            for (int i = 0; i < gridCol; ++i) {
+            const int limitCol = ClampI(gridCol, 0, cols);
+            for (int i = 0; i < limitCol; ++i) {
                 if (findTargetInCol(i)) {
                     targetCol_ = i;
                     found = true;
@@ -778,33 +799,45 @@ public:
                 }
             }
             if (!found) {
+                bombarding_ = false;
                 state = EnemyState::Normal;
                 attackTimer = 0;
                 animTimer_ = 0;
             } else {
-                state = EnemyState::Acting;
+                spriteName = "spr_ice_cart_mouse";
                 ++attackTimer;
+                if (attackTimer < currentCycle - flashSpeed * 12) {
+                    state = EnemyState::Idle;
+                } else {
+                    state = EnemyState::Attack;
+                }
                 if (attackTimer == currentCycle - flashSpeed * 7) {
                     FireIceBall(world);
                 }
                 if (attackTimer >= currentCycle) {
                     attackTimer = 0;
                     animTimer_ = 0;
+                    state = EnemyState::Idle;
                 }
+                return;
             }
         }
-        const GridCoord after = world.WorldToGrid(x, y);
-        if (after.valid) {
-            gridCol = after.col;
-            gridRow = after.row;
+
+        // No non-coffee/non-dwarf targets ahead in lane: roll forward crushing obstacles!
+        if (state == EnemyState::Idle) {
+            state = EnemyState::Normal;
         }
+        spriteName = "spr_ice_cart_mouse";
+        EnemyBase::OnStep(world);
     }
 
 private:
     void FireIceBall(BattleWorld& world) {
         if (targetCol_ < 0) return;
         const float bx = x - 10.0f;
-        const float by = y - 220.0f;
+        // Upstream obj_ice_cart_mouse/Step_0.gml:137 spawns at (x - 10, y - 220) where
+        // enemy renders at enemyBaseY = y + 34.0f.
+        const float by = (y + 34.0f) - 220.0f;
         const float targetX = world.GridToWorld(targetCol_, gridRow).x;
         const float distanceX = targetX - bx;
         const float flightTime =
@@ -827,6 +860,7 @@ private:
 
     int animTimer_ = 0;
     int targetCol_ = -1;
+    bool bombarding_ = false;
 };
 
 // ============================================================================
@@ -877,12 +911,13 @@ public:
         if (state == EnemyState::Appear) {
             const float targetX = world.GridToWorld(9, gridRow).x + 10.0f;
             if (x != targetX) x = targetX;
+            const int flashSpeed = isSlowdown ? 12 : 6;
             ++animTimer_;
-            if (!thrown_ && animTimer_ == 6 * 4 - 1) {
+            if (!thrown_ && animTimer_ >= flashSpeed * 4 - 1) {
                 thrown_ = true;
                 SpawnSubEnemy(world, "snowball_mouse_ball", gridRow, x - 80.0f, y);
             }
-            if (animTimer_ >= 6 * 7 - 1) {
+            if (animTimer_ >= flashSpeed * 7 - 1) {
                 timer = 0;
                 attackTimer = 0;
                 state = EnemyState::Normal;
@@ -1081,7 +1116,7 @@ public:
         const int row = gridRow;
         world.DestroyCardsInCellByEnemy(col, row, true);
         const WorldPos p = world.GridToWorld(col, row);
-        SpawnSubEnemy(world, "snow_giant_mouse_grave", row, p.x, p.y + 38.0f);
+        SpawnSubEnemy(world, "snow_giant_mouse_grave", row, p.x, p.y);
     }
 
 private:
@@ -1307,6 +1342,7 @@ public:
                 attackTimer = 0;
                 if (target != nullptr && !target->invincible) {
                     target->OnDamaged(world, atk);
+                    BattleEventBus::Instance().EmitSfx("snd_chomp1", 0.6f);
                 }
             }
         }
@@ -1695,7 +1731,7 @@ public:
                             if (destroyed > 0) {
                                 const WorldPos p = world.GridToWorld(col, row);
                                 SpawnSubEnemy(world, "ice_giant_mouse_ice_barrier", row,
-                                              p.x, p.y + 38.0f);
+                                              p.x, p.y);
                             }
                         }
                     }
@@ -1814,6 +1850,14 @@ public:
 
     void OnStep(BattleWorld& world) override {
         if (!alive || world.IsPaused()) return;
+        frozenTimer = 0;
+        isFrozen = false;
+        stunTimer = 0;
+        isStun = false;
+        scareTimer = 0;
+        isScare = false;
+        iceTimer = 0;
+        isSlowdown = false;
         if (flashValue > 0.0f) {
             flashValue = std::max(0.0f, flashValue - 10.0f);
         }
@@ -1928,6 +1972,14 @@ public:
 
     void OnStep(BattleWorld& world) override {
         if (!alive || world.IsPaused()) return;
+        frozenTimer = 0;
+        isFrozen = false;
+        stunTimer = 0;
+        isStun = false;
+        scareTimer = 0;
+        isScare = false;
+        iceTimer = 0;
+        isSlowdown = false;
         const GridCoord gp = world.WorldToGrid(x, y);
         if (!gridClaimed_ &&
             gp.col >= 0 && gp.col < world.GetCols() &&
@@ -2063,7 +2115,7 @@ public:
                                 const WorldPos p =
                                     world.GridToWorld(c->gridCol, c->gridRow);
                                 SpawnSubEnemy(world, "ice_giant_mouse_ice_barrier",
-                                              c->gridRow, p.x, p.y + 38.0f);
+                                              c->gridRow, p.x, p.y);
                             }
                         }
                         contactFrames_.erase(c->id);

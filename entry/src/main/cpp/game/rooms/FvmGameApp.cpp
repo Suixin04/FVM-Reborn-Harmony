@@ -25,17 +25,63 @@ namespace fvm {
 namespace {
 
 // HarmonyOS XComponent key codes (native_xcomponent_key_event.h)
-constexpr int32_t kKey0 = 2000;
-constexpr int32_t kKey1 = 2001;
-constexpr int32_t kKey9 = 2009;
-constexpr int32_t kKeyQ = 2033;
 constexpr int32_t kKeyR = 2034;
 constexpr int32_t kKeyShiftLeft = 2047;
 constexpr int32_t kKeyShiftRight = 2048;
+constexpr int32_t kKeyTab = 2049;
 constexpr int32_t kKeySpace = 2050;
 constexpr int32_t kKeyEnter = 2054;
 constexpr int32_t kKeyEsc = 2070;
 constexpr int32_t kKeyF3 = 2092;
+
+// Upstream objects/obj_game_init/Create_0.gml:80-105 default slot hotkeys:
+// Slots 1..10 = 1..9, 0; Slots 11..16 = Q, W, E, R, T, Y; Slots 17..21 = A, S, D, F, G.
+constexpr int32_t kDefaultSlotHotkeys[21] = {
+    2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2000, // 1..9, 0
+    2033, 2039, 2021, 2034, 2036, 2041,                         // Q, W, E, R, T, Y
+    2017, 2035, 2020, 2022, 2023                                // A, S, D, F, G
+};
+
+// Upstream global.shovel_order (objects/obj_battle/Create_0.gml:113-114 & obj_shovel_slot/Step_0.gml:90-104):
+// ["normal", "shield", "shield_outer", "lilypad", "coffee"] -> Main -> Overlay -> Base -> Floating.
+constexpr CardLayer kShovelLayerOrder[4] = {
+    CardLayer::Main,
+    CardLayer::Overlay,
+    CardLayer::Base,
+    CardLayer::Floating
+};
+
+int32_t NormalizeAppKeyCode(int32_t code) {
+    if (code >= 2104 && code <= 2113) {
+        return 2000 + (code - 2104); // Numpad 0..9 -> 0..9
+    }
+    return code;
+}
+
+std::string FormatHotkeyCodeLabel(int32_t code) {
+    const int32_t norm = NormalizeAppKeyCode(code);
+    if (norm <= 0) return "";
+    if (norm == kKeyTab) return "Tab";
+    if (norm >= 2000 && norm <= 2009) {
+        char buf[4] = {static_cast<char>('0' + (norm - 2000)), '\0', '\0', '\0'};
+        return buf;
+    }
+    if (norm >= 2017 && norm <= 2042) {
+        char buf[4] = {static_cast<char>('A' + (norm - 2017)), '\0', '\0', '\0'};
+        return buf;
+    }
+    return "";
+}
+
+bool IsCardSlotUnlockLevelId(const std::string& lid) {
+    return lid == "cookie_island" ||
+           lid == "salad_island_land" ||
+           lid == "salad_island_water" ||
+           lid == "champagne_island_land" ||
+           lid == "champagne_island_water" ||
+           lid == "cocoa_island_daytime" ||
+           lid == "curry_island_night";
+}
 
 // Ready Room authentic coordinates (upstream obj_readyroom_manager placed at x=32, y=0)
 constexpr float kReadyDeckStartX = 867.0f;
@@ -58,6 +104,36 @@ constexpr float kBattleFlameBoxY = 0.0f;
 constexpr float kBattleSlotStartX = 535.0f;
 constexpr float kBattleSlotY = 90.0f;
 constexpr float kBattleSlotStepX = 90.0f;
+
+// GuiStack.gml timing constants
+constexpr float kRoomTransOutSec = 0.22f;
+constexpr float kRoomTransInSec = 0.30f;
+constexpr float kModalOpenSec = 0.28f;
+constexpr float kModalCloseSec = 0.18f;
+constexpr float kModalSlidePx = 260.0f;
+
+float EaseOutQuad(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    const float inv = 1.0f - t;
+    return 1.0f - inv * inv;
+}
+
+uint32_t ScaleArgbAlpha8Step(uint32_t argb, float factor) {
+    const int step = std::clamp(static_cast<int>(std::lround(factor * 8.0f)), 0, 8);
+    if (step >= 8) return argb;
+    if (step <= 0) return argb & 0x00FFFFFFu;
+    const uint32_t baseA = (argb >> 24) & 0xFFu;
+    const uint32_t nextA = (baseA * static_cast<uint32_t>(step) + 4u) / 8u;
+    return (argb & 0x00FFFFFFu) | (std::min<uint32_t>(255u, nextA) << 24);
+}
+
+void CopyGlobalConfigMeta(const SaveData& src, SaveData& dst) {
+    for (const auto& kv : src.pcMeta) {
+        if (kv.first == "pc_difficulty" || kv.first.rfind("cfg_", 0) == 0) {
+            dst.pcMeta[kv.first] = kv.second;
+        }
+    }
+}
 
 struct WorldMapHotspot {
     const char* mapId;
@@ -167,11 +243,6 @@ float EaseOutCubic(float t) {
     t = std::clamp(t, 0.0f, 1.0f);
     const float inv = 1.0f - t;
     return 1.0f - inv * inv * inv;
-}
-
-float EaseInQuad(float t) {
-    t = std::clamp(t, 0.0f, 1.0f);
-    return t * t;
 }
 
 std::string BossAvatarSprite(const DataCatalog& catalog, const std::string& bossId) {
@@ -313,6 +384,7 @@ bool FvmGameApp::Initialize() {
     townPanels_.SetHighFpsInterpChangedCallback([this](bool enabled) {
         if (highFpsInterpChangedFn_) highFpsInterpChangedFn_(enabled);
     });
+    townPanels_.SetResetSaveSlotCallback([this]() { ResetActiveSaveSlot(); });
 
     initialized_ = true;
     EnterMenu();
@@ -340,11 +412,135 @@ bool FvmGameApp::IsHighFpsInterpEnabled() const {
     return progression_.IsHighFpsInterpEnabled(saveData_);
 }
 
+int FvmGameApp::GetUiAnimLevel() const {
+    return std::clamp(progression_.GetConfigInt(saveData_, "cfg_ui_anim", 1), 0, 2);
+}
+
+float FvmGameApp::GetRoomTransitionAlpha() const {
+    if (GetUiAnimLevel() <= 0 || roomTransMode_ == 0) {
+        return 0.0f;
+    }
+    if (roomTransMode_ == 1) {
+        const float p = std::clamp(roomTransElapsed_ / kRoomTransOutSec, 0.0f, 1.0f);
+        return p * p;
+    }
+    const float p = std::clamp(roomTransElapsed_ / kRoomTransInSec, 0.0f, 1.0f);
+    const float inv = 1.0f - p;
+    return inv * inv * inv;
+}
+
+void FvmGameApp::StartRoomTransition(std::function<void()> onBlackAction) {
+    if (GetUiAnimLevel() <= 0) {
+        roomTransMode_ = 0;
+        roomTransElapsed_ = 0.0f;
+        roomTransAction_ = nullptr;
+        inRoomTransCallback_ = true;
+        if (onBlackAction) onBlackAction();
+        inRoomTransCallback_ = false;
+        roomFadeTicks_ = 0;
+        return;
+    }
+    if (roomTransMode_ != 1) {
+        const float curA = std::clamp(GetRoomTransitionAlpha(), 0.0f, 1.0f);
+        roomTransMode_ = 1;
+        roomTransElapsed_ = std::sqrt(curA) * kRoomTransOutSec;
+    }
+    roomTransAction_ = std::move(onBlackAction);
+}
+
+void FvmGameApp::StepRoomTransition() {
+    if (roomTransMode_ == 0) return;
+    if (GetUiAnimLevel() <= 0) {
+        if (roomTransMode_ == 1 && roomTransAction_) {
+            auto fn = std::move(roomTransAction_);
+            roomTransAction_ = nullptr;
+            inRoomTransCallback_ = true;
+            fn();
+            inRoomTransCallback_ = false;
+        }
+        roomTransMode_ = 0;
+        roomTransElapsed_ = 0.0f;
+        roomTransAction_ = nullptr;
+        roomFadeTicks_ = 0;
+        return;
+    }
+    roomTransElapsed_ += 1.0f / 60.0f;
+    if (roomTransMode_ == 1) {
+        if (roomTransElapsed_ >= kRoomTransOutSec) {
+            roomTransMode_ = 2;
+            roomTransElapsed_ = 0.0f;
+            auto fn = std::move(roomTransAction_);
+            roomTransAction_ = nullptr;
+            inRoomTransCallback_ = true;
+            if (fn) fn();
+            inRoomTransCallback_ = false;
+            roomFadeTicks_ = 0;
+        }
+    } else if (roomTransElapsed_ >= kRoomTransInSec) {
+        roomTransMode_ = 0;
+        roomTransElapsed_ = 0.0f;
+    }
+}
+
+void FvmGameApp::OpenWorldMapModalAnimated() {
+    worldMapModalOpen_ = true;
+    worldMapClosing_ = false;
+    if (GetUiAnimLevel() >= 1) {
+        worldMapAnimElapsed_ = 0.0f;
+        worldMapAnimProgress_ = 0.0f;
+    } else {
+        worldMapAnimElapsed_ = kModalOpenSec;
+        worldMapAnimProgress_ = 1.0f;
+    }
+}
+
+void FvmGameApp::RequestCloseWorldMapModal() {
+    if (!worldMapModalOpen_) return;
+    if (GetUiAnimLevel() <= 0) {
+        CloseWorldMapModal();
+        return;
+    }
+    if (!worldMapClosing_) {
+        worldMapClosing_ = true;
+        worldMapAnimElapsed_ = (1.0f - std::clamp(worldMapAnimProgress_, 0.0f, 1.0f)) * kModalCloseSec;
+    }
+}
+
+void FvmGameApp::OpenCampPortModalAnimated() {
+    campPortModalOpen_ = true;
+    campPortClosing_ = false;
+    if (GetUiAnimLevel() >= 1) {
+        campPortAnimElapsed_ = 0.0f;
+        campPortAnimProgress_ = 0.0f;
+    } else {
+        campPortAnimElapsed_ = kModalOpenSec;
+        campPortAnimProgress_ = 1.0f;
+    }
+}
+
+void FvmGameApp::RequestCloseCampPortModal() {
+    if (!campPortModalOpen_) return;
+    campPortCloseCountdown_ = 0;
+    campPortPendingMapId_.clear();
+    if (GetUiAnimLevel() <= 0) {
+        campPortModalOpen_ = false;
+        campPortClosing_ = false;
+        campPortAnimElapsed_ = 0.0f;
+        campPortAnimProgress_ = 1.0f;
+        return;
+    }
+    if (!campPortClosing_) {
+        campPortClosing_ = true;
+        campPortAnimElapsed_ = (1.0f - std::clamp(campPortAnimProgress_, 0.0f, 1.0f)) * kModalCloseSec;
+    }
+}
+
 void FvmGameApp::SetHighFpsInterpChangedCallback(std::function<void(bool)> cb) {
     highFpsInterpChangedFn_ = std::move(cb);
     townPanels_.SetHighFpsInterpChangedCallback([this](bool enabled) {
         if (highFpsInterpChangedFn_) highFpsInterpChangedFn_(enabled);
     });
+    townPanels_.SetResetSaveSlotCallback([this]() { ResetActiveSaveSlot(); });
 }
 
 void FvmGameApp::RefreshTaskTipMode() {
@@ -352,6 +548,13 @@ void FvmGameApp::RefreshTaskTipMode() {
 }
 
 void FvmGameApp::SnapshotBattleInterpolation() {
+    std::unordered_map<EntityId, std::pair<float, float>> nextCards;
+    for (const auto& up : battle_.GetCards()) {
+        const CardBase* c = up.get();
+        if (c && c->alive) nextCards[c->id] = {c->x, c->y};
+    }
+    prevCardPos_.swap(nextCards);
+
     std::unordered_map<EntityId, std::pair<float, float>> nextEnemies;
     for (const auto& up : battle_.GetEnemies()) {
         const EnemyBase* e = up.get();
@@ -365,6 +568,12 @@ void FvmGameApp::SnapshotBattleInterpolation() {
         if (b && b->alive) nextBullets[b->id] = {b->x, b->y};
     }
     prevBulletPos_.swap(nextBullets);
+
+    std::unordered_map<uint32_t, std::pair<float, float>> nextTransientProjs;
+    for (const auto& tp : SpriteAnimSystem::GetTransientProjectiles()) {
+        if (tp.trackKey != 0u) nextTransientProjs[tp.trackKey] = {tp.x, tp.y};
+    }
+    prevTransientProjPos_.swap(nextTransientProjs);
 
     std::unordered_map<EntityId, std::pair<float, float>> nextFlames;
     for (const auto& fl : battle_.GetFlames()) {
@@ -380,10 +589,51 @@ void FvmGameApp::SnapshotBattleInterpolation() {
 }
 
 void FvmGameApp::ClearBattleInterpolation() {
+    prevCardPos_.clear();
     prevEnemyPos_.clear();
     prevBulletPos_.clear();
+    prevTransientProjPos_.clear();
     prevFlamePos_.clear();
     prevGuardPos_.clear();
+}
+
+void FvmGameApp::StopReadyPoolScrollMomentum() {
+    readyPoolScrollTargetY_ = readyPoolScrollY_;
+    prevReadyPoolScrollY_ = readyPoolScrollY_;
+    readyPoolTouchDragging_ = false;
+    readyScrollbarDragging_ = false;
+    readyDragStartX_ = -9999.0f;
+    readyDragStartY_ = -9999.0f;
+}
+
+bool FvmGameApp::IsChapterAccessible(const std::string& mapId) const {
+    if (progression_.IsShowcaseUnlocked(saveData_, catalog_)) return true;
+    if (mapId == "delicious_island") return true;
+    if (!progression_.IsMapUnlocked(saveData_, mapId)) return false;
+    auto isCleared = [this](const std::string& levelId) {
+        auto it = saveData_.clearedLevels.find(levelId);
+        return it != saveData_.clearedLevels.end() && it->second > 0;
+    };
+    if (mapId == "tower_cake") {
+        return saveData_.playerLevel >= 8 || isCleared("temple");
+    }
+    if (mapId == "volcanic_island") {
+        return saveData_.playerLevel >= 21 || isCleared("abyss");
+    }
+    if (mapId == "floating_island") {
+        return saveData_.playerLevel >= 41 || isCleared("snowcap_volcano");
+    }
+    if (mapId == "volcanic_ruins") {
+        return saveData_.playerLevel >= 36 || isCleared("snowcap_volcano");
+    }
+    if (mapId == "undersea_vortex" || mapId == "explore_camp" ||
+        mapId == "thunder_snowy") {
+        return saveData_.playerLevel >= 20;
+    }
+    if (mapId == "desert_trip") {
+        return saveData_.playerLevel >= 20 || isCleared("chiffon_camp_daytime");
+    }
+    return true;
 }
 
 void FvmGameApp::StartCampPortRoute(const std::string& mapId) {
@@ -458,7 +708,7 @@ bool FvmGameApp::TickIslandNotice(const InputState& input) {
     }
     if (hitBtn(960.0f - 95.0f)) {
         islandNoticeOpen_ = false;
-        worldMapModalOpen_ = true;
+        OpenWorldMapModalAnimated();
         if (audio_) audio_->PlaySfx("snd_button", 0.85f);
         return true;
     }
@@ -500,6 +750,39 @@ void FvmGameApp::RenderIslandNotice() {
     }
 }
 
+std::string FvmGameApp::GlobalConfigPath() const {
+    const std::string writable = fs_ ? fs_->GetWritableDir() : "";
+    if (writable.empty()) return "";
+    return writable + "/saves/config.json";
+}
+
+std::string FvmGameApp::SlotSaveFilePath(int slot1to5) const {
+    const std::string writable = fs_ ? fs_->GetWritableDir() : "";
+    if (writable.empty()) return "";
+    const int idx0to4 = std::clamp(slot1to5, 1, 5) - 1;
+    return writable + "/saves/save" + std::to_string(idx0to4) + ".json";
+}
+
+void FvmGameApp::MigrateLegacySlotFilesIfNeeded() const {
+    const std::string writable = fs_ ? fs_->GetWritableDir() : "";
+    if (writable.empty()) return;
+    const std::string savesDir = writable + "/saves";
+    const std::string save0Path = savesDir + "/save0.json";
+    const std::string cfgPath = savesDir + "/config.json";
+    // Migrate legacy 1-indexed save1..save5.json -> upstream 0-indexed save0..save4.json
+    // in ascending order when neither save0.json nor config.json exists yet.
+    if (::access(save0Path.c_str(), F_OK) == 0 || ::access(cfgPath.c_str(), F_OK) == 0) {
+        return;
+    }
+    for (int legacySlot = 1; legacySlot <= 5; ++legacySlot) {
+        const std::string oldPath = savesDir + "/save" + std::to_string(legacySlot) + ".json";
+        const std::string newPath = savesDir + "/save" + std::to_string(legacySlot - 1) + ".json";
+        if (::access(oldPath.c_str(), F_OK) == 0 && ::access(newPath.c_str(), F_OK) != 0) {
+            ::rename(oldPath.c_str(), newPath.c_str());
+        }
+    }
+}
+
 int FvmGameApp::ReadActiveSlotMarker() const {
     const std::string writable = fs_ ? fs_->GetWritableDir() : "";
     if (writable.empty()) return 1;
@@ -535,8 +818,9 @@ void FvmGameApp::WriteActiveSlotMarker() const {
 
 void FvmGameApp::SyncSettingsFromSave() {
     playerTotalTimeFrames_ = progression_.GetPlayerTotalTimeFrames(saveData_);
-    const int difficulty = progression_.GetGameDifficulty(saveData_);
-    hardMode_ = (difficulty >= 1);
+    const int difficulty = std::clamp(progression_.GetGameDifficulty(saveData_), 0, 3);
+    // Upstream 4-tier difficulty: 0=美味级, 1=火山级(default Normal), 2=浮空级(Hard), 3=星际级(Extreme)
+    hardMode_ = (difficulty >= 2);
     showPerfBadge_ = progression_.GetConfigFlag(saveData_, "cfg_show_perf", false);
     pauseDimEnabled_ = progression_.GetConfigFlag(saveData_, "cfg_pause_dim", true);
     if (audio_) {
@@ -549,9 +833,13 @@ void FvmGameApp::SyncSettingsFromSave() {
 }
 
 void FvmGameApp::ApplyConfigChanged(int difficulty, bool showPerfHud, bool pauseDim) {
-    hardMode_ = (std::clamp(difficulty, 0, 3) >= 1);
+    hardMode_ = (std::clamp(difficulty, 0, 3) >= 2);
     showPerfBadge_ = showPerfHud;
     pauseDimEnabled_ = pauseDim;
+    const std::string cfgPath = GlobalConfigPath();
+    if (!cfgPath.empty()) {
+        progression_.SaveGlobalConfig(cfgPath, saveData_);
+    }
     if (room_ == RoomId::TowerCake) {
         RefreshTowerSelectionPreview();
     }
@@ -562,51 +850,54 @@ void FvmGameApp::RefreshSaveSlotSummaries() {
         saveSlotSummaries_[static_cast<size_t>(i)] = "空存档";
     }
     const std::string writable = fs_ ? fs_->GetWritableDir() : "";
-    if (writable.empty()) return;
-    for (int slot = 1; slot <= 5; ++slot) {
-        const std::string path = writable + "/saves/save" + std::to_string(slot) + ".json";
-        SaveData sd{};
-        if (SaveManager::LoadFromFile(path, sd, nullptr)) {
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "Lv.%d · %d金", sd.playerLevel, sd.gold);
-            saveSlotSummaries_[static_cast<size_t>(slot - 1)] = buf;
+    if (!writable.empty()) {
+        MigrateLegacySlotFilesIfNeeded();
+        for (int slot = 1; slot <= 5; ++slot) {
+            const std::string path = SlotSaveFilePath(slot);
+            SaveData sd{};
+            if (SaveManager::LoadFromFile(path, sd, nullptr)) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "Lv.%d·%d金", sd.playerLevel, sd.gold);
+                saveSlotSummaries_[static_cast<size_t>(slot - 1)] = buf;
+            }
         }
+    }
+    if (activeSaveSlot_ >= 1 && activeSaveSlot_ <= 5 && saveData_.playerLevel >= 1) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "Lv.%d·%d金", saveData_.playerLevel, saveData_.gold);
+        saveSlotSummaries_[static_cast<size_t>(activeSaveSlot_ - 1)] = buf;
     }
 }
 
 void FvmGameApp::InitFreshSave() {
+    // 1:1 parity with upstream reset_file(file_slot) in scripts/load_file/load_file.gml:
+    // level=1, exp=0, gold=0, max_slot=5, long_bao_gun, and 4 starter 0-star cards.
     saveData_ = SaveData{};
     saveData_.version = 1.8;
-    saveData_.playerLevel = 15;
-    saveData_.gold = 1200;
+    saveData_.playerLevel = 1;
+    saveData_.playerExp = 0;
+    saveData_.gold = 0;
+    saveData_.campCurrency = 0;
+    saveData_.maxSkillLevel = 0;
+    saveData_.eliteUnlocked = false;
+    playerTotalTimeFrames_ = 0;
 
-    // Ensure Phase 3 starter roster + ProgressionSystem starter unlocks exist on fresh profile
-    const char* starterPool[] = {
-        "small_fire", "goblet_lamp", "xiao_long_bao", "double_long_bao", "ice_long_bao",
-        "triple_wine_rack", "coffee_cup", "water_tea_cup", "coffee_pot", "salad_pult",
-        "stinky_tofu_pult", "toast_bread", "chocolate_bread", "wooden_plate", "brazier",
-        "mouse_clip", "flour_sack", "coke_bomb", "ice_bucket_bomb", "kettle_bomb", "fishbone",
-    };
-    for (const char* cid : starterPool) {
-        if (catalog_.FindCard(cid)) {
-            progression_.UnlockCard(saveData_, cid, catalog_, 3, 0);
-        }
-    }
-    progression_.EnsureStarterUnlocks(saveData_, catalog_);
+    progression_.SetPlayerName(saveData_, "Player");
+    progression_.SetPlayerTotalTimeFrames(saveData_, 0);
     progression_.SetGameDifficulty(saveData_, 1);
-    saveData_.activeDeck = {
-        "small_fire", "xiao_long_bao", "double_long_bao", "ice_long_bao",
-        "salad_pult", "toast_bread", "mouse_clip", "flour_sack", "coke_bomb"
-    };
+    progression_.SetConfigInt(saveData_, "cfg_ui_anim", 1);
+    progression_.EnsureStarterUnlocks(saveData_, catalog_);
 }
 
 void FvmGameApp::LoadOrInitSave() {
     const std::string writable = fs_ ? fs_->GetWritableDir() : "";
+    const std::string cfgPath = GlobalConfigPath();
     activeSaveSlot_ = ReadActiveSlotMarker();
     if (!writable.empty()) {
         const std::string savesDir = writable + "/saves";
         ::mkdir(savesDir.c_str(), 0755);
-        saveFilePath_ = savesDir + "/save" + std::to_string(activeSaveSlot_) + ".json";
+        MigrateLegacySlotFilesIfNeeded();
+        saveFilePath_ = SlotSaveFilePath(activeSaveSlot_);
         std::string err;
         if (SaveManager::LoadFromFile(saveFilePath_, saveData_, &err)) {
             progression_.EnsureStarterUnlocks(saveData_, catalog_);
@@ -614,34 +905,101 @@ void FvmGameApp::LoadOrInitSave() {
                 saveData_.pcMeta.find("pc_difficulty") == saveData_.pcMeta.end()) {
                 progression_.SetGameDifficulty(saveData_, progression_.GetGameDifficulty(saveData_));
             }
+            if (!cfgPath.empty()) {
+                if (!progression_.LoadGlobalConfig(cfgPath, saveData_)) {
+                    progression_.SaveGlobalConfig(cfgPath, saveData_);
+                }
+            }
             SyncSettingsFromSave();
             selectedDeckIds_ = saveData_.activeDeck;
+            WriteActiveSlotMarker();
             RefreshSaveSlotSummaries();
-            FVM_LOGI("Loaded existing save slot %d: level=%d gold=%d cards=%zu cleared=%zu",
-                     activeSaveSlot_, saveData_.playerLevel, saveData_.gold,
+            FVM_LOGI("Loaded existing save slot %d (%s): level=%d gold=%d cards=%zu cleared=%zu",
+                     activeSaveSlot_, saveFilePath_.c_str(), saveData_.playerLevel, saveData_.gold,
                      saveData_.cards.size(), saveData_.clearedLevels.size());
             return;
         }
     }
 
     InitFreshSave();
+    if (!cfgPath.empty()) {
+        if (!progression_.LoadGlobalConfig(cfgPath, saveData_)) {
+            progression_.SaveGlobalConfig(cfgPath, saveData_);
+        }
+    }
     SyncSettingsFromSave();
     selectedDeckIds_ = saveData_.activeDeck;
+    if (!saveFilePath_.empty()) {
+        SaveManager::SaveToFile(saveFilePath_, saveData_, nullptr);
+    }
+    WriteActiveSlotMarker();
     RefreshSaveSlotSummaries();
+}
+
+void FvmGameApp::ResetActiveSaveSlot() {
+    const SaveData preservedGlobal = saveData_;
+    const std::string cfgPath = GlobalConfigPath();
+    if (!cfgPath.empty()) {
+        progression_.SaveGlobalConfig(cfgPath, saveData_);
+    }
+    if (!saveFilePath_.empty()) {
+        ::unlink(saveFilePath_.c_str());
+    }
+    InitFreshSave();
+    CopyGlobalConfigMeta(preservedGlobal, saveData_);
+    if (!cfgPath.empty()) {
+        progression_.LoadGlobalConfig(cfgPath, saveData_);
+    }
+    WriteActiveSlotMarker();
+    SyncSettingsFromSave();
+    RebuildAvailableCardPool();
+
+    // Upstream obj_edit_menu reset_file -> return cleanly to Delicious Town & delicious_island!
+    currentMapId_ = "delicious_island";
+    LoadCurrentMapNodes();
+    returnToTowerCake_ = false;
+    isCustomLabBattle_ = false;
+    activePresetTab_ = 1;
+    selectedDeckIds_ = saveData_.activeDeck;
+    deckFirstVisibleSlot_ = 0;
+    flyingCards_.clear();
+    CloseWorldMapModal();
+    campPortModalOpen_ = false;
+    campPortClosing_ = false;
+    campPortCloseCountdown_ = 0;
+    campPortPendingMapId_.clear();
+    islandNoticeOpen_ = false;
+    enemyPreviewModalOpen_ = false;
+    readyQuitConfirmOpen_ = false;
+    readyGuideConfirmOpen_ = false;
+    towerConfirmOpen_ = false;
+    roomTransMode_ = 0;
+    roomTransElapsed_ = 0.0f;
+    roomTransAction_ = nullptr;
+    if (initialized_) {
+        EnterMenu();
+    } else {
+        RefreshTaskTipMode();
+        PersistSave();
+    }
 }
 
 void FvmGameApp::SwitchSaveSlot(int slot1to5) {
     const int slot = std::clamp(slot1to5, 1, 5);
-    if (slot == activeSaveSlot_ && !saveFilePath_.empty()) return;
+    const SaveData preservedGlobal = saveData_;
+    const std::string cfgPath = GlobalConfigPath();
     if (!saveFilePath_.empty()) {
         PersistSave();
+    } else if (!cfgPath.empty()) {
+        progression_.SaveGlobalConfig(cfgPath, saveData_);
     }
     activeSaveSlot_ = slot;
     const std::string writable = fs_ ? fs_->GetWritableDir() : "";
     if (!writable.empty()) {
         const std::string savesDir = writable + "/saves";
         ::mkdir(savesDir.c_str(), 0755);
-        saveFilePath_ = savesDir + "/save" + std::to_string(activeSaveSlot_) + ".json";
+        MigrateLegacySlotFilesIfNeeded();
+        saveFilePath_ = SlotSaveFilePath(activeSaveSlot_);
     }
     SaveData loaded{};
     bool hasExisting = false;
@@ -654,20 +1012,42 @@ void FvmGameApp::SwitchSaveSlot(int slot1to5) {
     } else {
         InitFreshSave();
     }
+    CopyGlobalConfigMeta(preservedGlobal, saveData_);
+    if (!cfgPath.empty()) {
+        progression_.LoadGlobalConfig(cfgPath, saveData_);
+    }
     WriteActiveSlotMarker();
     SyncSettingsFromSave();
     RebuildAvailableCardPool();
+
+    // Upstream obj_save_slot_select_btn/Mouse_4.gml:22 -> reset chapter/preset & return to room_menu
+    currentMapId_ = "delicious_island";
+    LoadCurrentMapNodes();
+    returnToTowerCake_ = false;
+    isCustomLabBattle_ = false;
+    activePresetTab_ = 1;
     selectedDeckIds_ = saveData_.activeDeck;
-    worldMapModalOpen_ = false;
+    deckFirstVisibleSlot_ = 0;
+    flyingCards_.clear();
+    CloseWorldMapModal();
     campPortModalOpen_ = false;
+    campPortClosing_ = false;
     campPortCloseCountdown_ = 0;
     campPortPendingMapId_.clear();
     islandNoticeOpen_ = false;
     enemyPreviewModalOpen_ = false;
     readyQuitConfirmOpen_ = false;
+    readyGuideConfirmOpen_ = false;
     towerConfirmOpen_ = false;
-    RefreshTaskTipMode();
-    PersistSave();
+    roomTransMode_ = 0;
+    roomTransElapsed_ = 0.0f;
+    roomTransAction_ = nullptr;
+    if (initialized_) {
+        EnterMenu();
+    } else {
+        RefreshTaskTipMode();
+        PersistSave();
+    }
 }
 
 std::string FvmGameApp::QuerySaveSlotSummary(int slot1to5) const {
@@ -678,6 +1058,10 @@ std::string FvmGameApp::QuerySaveSlotSummary(int slot1to5) const {
 void FvmGameApp::PersistSave() {
     if (playerTotalTimeFrames_ > 0 || saveData_.pcMeta.count("pc_player_total_time") > 0) {
         progression_.SetPlayerTotalTimeFrames(saveData_, playerTotalTimeFrames_);
+    }
+    const std::string cfgPath = GlobalConfigPath();
+    if (!cfgPath.empty()) {
+        progression_.SaveGlobalConfig(cfgPath, saveData_);
     }
     if (!saveFilePath_.empty()) {
         std::string err;
@@ -701,7 +1085,22 @@ bool FvmGameApp::ImportExternalSaveJson(const std::string& json) {
     if (!SaveManager::Deserialize(json, imported)) {
         return false;
     }
+    const SaveData preservedGlobal = saveData_;
+    bool importedHasGlobalCfg = false;
+    for (const auto& kv : imported.pcMeta) {
+        if (kv.first == "pc_difficulty" || kv.first.rfind("cfg_", 0) == 0) {
+            importedHasGlobalCfg = true;
+            break;
+        }
+    }
     saveData_ = std::move(imported);
+    if (!importedHasGlobalCfg) {
+        CopyGlobalConfigMeta(preservedGlobal, saveData_);
+        const std::string cfgPath = GlobalConfigPath();
+        if (!cfgPath.empty()) {
+            progression_.LoadGlobalConfig(cfgPath, saveData_);
+        }
+    }
     progression_.EnsureStarterUnlocks(saveData_, catalog_);
     SyncSettingsFromSave();
     RebuildAvailableCardPool();
@@ -797,7 +1196,7 @@ void FvmGameApp::QuerySavedCardStarShape(
     int& outShape,
     int& outMaxShape
 ) const {
-    outStar = 3;
+    outStar = 0;
     outShape = 0;
     outMaxShape = 0;
     if (const OwnedCardSave* oc = progression_.FindOwnedCard(saveData_, cardId)) {
@@ -854,14 +1253,22 @@ std::string FvmGameApp::CardSpriteName(const std::string& cardId, int shape) con
 void FvmGameApp::CollectLevelEnemyTypes() {
     levelEnemyIds_.clear();
     levelBossIds_.clear();
+    auto pushBoss = [this](const std::string& bid) {
+        if (!bid.empty() &&
+            std::find(levelBossIds_.begin(), levelBossIds_.end(), bid) == levelBossIds_.end()) {
+            levelBossIds_.push_back(bid);
+        }
+    };
     for (const auto& w : activeLevelCfg_.waves) {
+        if (w.isBoss) {
+            pushBoss(w.bossId);
+            pushBoss(w.boss2Id);
+        }
         for (const auto& sw : w.subwaves) {
             for (const auto& sp : sw.spawns) {
                 if (sp.enemyId.empty()) continue;
                 if (sp.isBoss || catalog_.FindBoss(sp.enemyId) != nullptr) {
-                    if (std::find(levelBossIds_.begin(), levelBossIds_.end(), sp.enemyId) == levelBossIds_.end()) {
-                        levelBossIds_.push_back(sp.enemyId);
-                    }
+                    pushBoss(sp.enemyId);
                 } else {
                     if (std::find(levelEnemyIds_.begin(), levelEnemyIds_.end(), sp.enemyId) == levelEnemyIds_.end()) {
                         levelEnemyIds_.push_back(sp.enemyId);
@@ -1047,7 +1454,7 @@ void FvmGameApp::BuildDefaultDeckForLevel(const LevelConfig& level, int presetMo
         tryPush(cid);
     }
 
-    const int maxSlots = std::clamp(progression_.GetMaxDeckSlots(saveData_), 6,
+    const int maxSlots = std::clamp(progression_.GetMaxDeckSlots(saveData_), 1,
                                     ProgressionSystem::kAbsoluteMaxDeckSlots);
     const int initialCap = std::min(maxSlots, kReadyVisibleDeckCols);
     if (static_cast<int>(selectedDeckIds_.size()) > initialCap) {
@@ -1059,20 +1466,29 @@ void FvmGameApp::BuildDefaultDeckForLevel(const LevelConfig& level, int presetMo
 // ==================== Programmatic & User Navigation ====================
 
 void FvmGameApp::EnterMenu() {
+    if (!inRoomTransCallback_) {
+        roomTransMode_ = 0;
+        roomTransElapsed_ = 0.0f;
+        roomTransAction_ = nullptr;
+    }
     room_ = RoomId::Menu;
-    roomFadeTicks_ = 14;
+    roomFadeTicks_ = (!inRoomTransCallback_ && GetUiAnimLevel() >= 1) ? 14 : 0;
     pauseMenuOpen_ = false;
     pauseConfirmMode_ = 0;
     enemyPreviewModalOpen_ = false;
     readyQuitConfirmOpen_ = false;
+    readyGuideConfirmOpen_ = false;
     towerConfirmOpen_ = false;
-    worldMapModalOpen_ = false;
+    CloseWorldMapModal();
     campPortModalOpen_ = false;
+    campPortClosing_ = false;
     campPortCloseCountdown_ = 0;
     campPortPendingMapId_.clear();
     islandNoticeOpen_ = false;
     awaitingInitialPlayerPlacement_ = false;
     townPanels_.Close();
+    battleBgmSilencedForPause_ = false;
+    SyncSettingsFromSave();
     if (sprites_) sprites_->EvictUnusedExcept("maps", "player");
     if (audio_) audio_->PlayBgm("mus_town", 0.55f, true);
     RefreshTaskTipMode();
@@ -1091,19 +1507,25 @@ bool FvmGameApp::SelectMap(const std::string& mapId) {
 }
 
 void FvmGameApp::EnterMap() {
+    if (!inRoomTransCallback_) {
+        roomTransMode_ = 0;
+        roomTransElapsed_ = 0.0f;
+        roomTransAction_ = nullptr;
+    }
     if (currentMapId_ == "tower_cake") {
         currentMapId_ = "delicious_island";
     }
     LoadCurrentMapNodes();
     room_ = RoomId::Map;
-    roomFadeTicks_ = 14;
+    roomFadeTicks_ = (!inRoomTransCallback_ && GetUiAnimLevel() >= 1) ? 14 : 0;
     pauseMenuOpen_ = false;
     pauseConfirmMode_ = 0;
     enemyPreviewModalOpen_ = false;
     readyQuitConfirmOpen_ = false;
     towerConfirmOpen_ = false;
-    worldMapModalOpen_ = false;
+    CloseWorldMapModal();
     campPortModalOpen_ = false;
+    campPortClosing_ = false;
     campPortCloseCountdown_ = 0;
     campPortPendingMapId_.clear();
     islandNoticeOpen_ = false;
@@ -1111,6 +1533,8 @@ void FvmGameApp::EnterMap() {
     isCustomLabBattle_ = false;
     awaitingInitialPlayerPlacement_ = false;
     townPanels_.Close();
+    battleBgmSilencedForPause_ = false;
+    SyncSettingsFromSave();
     if (sprites_) sprites_->EvictUnusedExcept("maps", "player");
     if (audio_) audio_->PlayBgm("mus_town", 0.55f, true);
     RefreshTaskTipMode();
@@ -1119,15 +1543,21 @@ void FvmGameApp::EnterMap() {
 }
 
 void FvmGameApp::EnterTowerCake() {
+    if (!inRoomTransCallback_) {
+        roomTransMode_ = 0;
+        roomTransElapsed_ = 0.0f;
+        roomTransAction_ = nullptr;
+    }
     room_ = RoomId::TowerCake;
-    roomFadeTicks_ = 14;
+    roomFadeTicks_ = (!inRoomTransCallback_ && GetUiAnimLevel() >= 1) ? 14 : 0;
     pauseMenuOpen_ = false;
     pauseConfirmMode_ = 0;
     enemyPreviewModalOpen_ = false;
     readyQuitConfirmOpen_ = false;
     towerConfirmOpen_ = false;
-    worldMapModalOpen_ = false;
+    CloseWorldMapModal();
     campPortModalOpen_ = false;
+    campPortClosing_ = false;
     campPortCloseCountdown_ = 0;
     campPortPendingMapId_.clear();
     islandNoticeOpen_ = false;
@@ -1135,6 +1565,8 @@ void FvmGameApp::EnterTowerCake() {
     isCustomLabBattle_ = false;
     awaitingInitialPlayerPlacement_ = false;
     townPanels_.Close();
+    battleBgmSilencedForPause_ = false;
+    SyncSettingsFromSave();
     if (towerNodes_.empty()) {
         if (const WorldMapDef* tc = catalog_.FindMap("tower_cake")) {
             towerNodes_ = tc->levels;
@@ -1173,14 +1605,21 @@ void FvmGameApp::RefreshTowerSelectionPreview() {
                    (sprites_ && sprites_->FindSprite(towerPreviewCfg_.mapSprite) == nullptr)) {
             towerPreviewCfg_.mapSprite = "spr_temple";
         }
+        auto pushPreviewEnemy = [this](const std::string& eid) {
+            if (!eid.empty() &&
+                std::find(towerPreviewEnemies_.begin(), towerPreviewEnemies_.end(), eid) ==
+                    towerPreviewEnemies_.end()) {
+                towerPreviewEnemies_.push_back(eid);
+            }
+        };
         for (const auto& w : towerPreviewCfg_.waves) {
+            if (w.isBoss) {
+                pushPreviewEnemy(w.bossId);
+                pushPreviewEnemy(w.boss2Id);
+            }
             for (const auto& sw : w.subwaves) {
                 for (const auto& sp : sw.spawns) {
-                    if (!sp.enemyId.empty() &&
-                        std::find(towerPreviewEnemies_.begin(), towerPreviewEnemies_.end(), sp.enemyId) ==
-                            towerPreviewEnemies_.end()) {
-                        towerPreviewEnemies_.push_back(sp.enemyId);
-                    }
+                    pushPreviewEnemy(sp.enemyId);
                 }
             }
         }
@@ -1260,10 +1699,14 @@ void FvmGameApp::EnterReadyRoom() {
     enemyPreviewModalOpen_ = false;
     readyPreviewPage_ = 0;
     readyQuitConfirmOpen_ = false;
+    readyGuideConfirmOpen_ = false;
     towerConfirmOpen_ = false;
-    worldMapModalOpen_ = false;
+    CloseWorldMapModal();
     campPortModalOpen_ = false;
+    campPortClosing_ = false;
     townPanels_.Close();
+    battleBgmSilencedForPause_ = false;
+    SyncSettingsFromSave();
     battleStartAnimTicks_ = 0;
     deckFirstVisibleSlot_ = 0;
     readyPoolScrollY_ = 0.0f;
@@ -1274,8 +1717,13 @@ void FvmGameApp::EnterReadyRoom() {
     if (!selectedDeckIds_.empty()) {
         inspectedCardId_ = selectedDeckIds_.front();
     }
+    if (!inRoomTransCallback_) {
+        roomTransMode_ = 0;
+        roomTransElapsed_ = 0.0f;
+        roomTransAction_ = nullptr;
+    }
     room_ = RoomId::Ready;
-    roomFadeTicks_ = 14;
+    roomFadeTicks_ = (!inRoomTransCallback_ && GetUiAnimLevel() >= 1) ? 14 : 0;
     PrefetchActiveLevelAssets();
     RefreshTaskTipMode();
     if (audio_) audio_->PlayBgm("mus_readyroom", 0.55f, true);
@@ -1285,7 +1733,8 @@ void FvmGameApp::EnterReadyRoom() {
 void FvmGameApp::LaunchCustomLevel(const LevelConfig& customCfg, const std::string& customTitle) {
     RebuildAvailableCardPool();
     activeLevelCfg_ = customCfg;
-    if (activeLevelCfg_.mapSprite.empty()) {
+    if (activeLevelCfg_.mapSprite.empty() ||
+        (sprites_ && sprites_->FindSprite(activeLevelCfg_.mapSprite) == nullptr)) {
         activeLevelCfg_.mapSprite = "spr_cookie_island";
     }
     levelLoaded_ = true;
@@ -1302,42 +1751,75 @@ void FvmGameApp::LaunchCustomLevel(const LevelConfig& customCfg, const std::stri
 
     CollectLevelEnemyTypes();
     activePresetTab_ = 1;
-    BuildDefaultDeckForLevel(activeLevelCfg_, 1);
+    const int maxDeckSlots = std::clamp(progression_.GetMaxDeckSlots(saveData_), 1,
+                                        ProgressionSystem::kAbsoluteMaxDeckSlots);
+    selectedDeckIds_.clear();
+    for (const auto& cid : saveData_.activeDeck) {
+        if (static_cast<int>(selectedDeckIds_.size()) >= maxDeckSlots) break;
+        if (std::find(availableCardPool_.begin(), availableCardPool_.end(), cid) != availableCardPool_.end() &&
+            std::find(selectedDeckIds_.begin(), selectedDeckIds_.end(), cid) == selectedDeckIds_.end()) {
+            selectedDeckIds_.push_back(cid);
+        }
+    }
+    if (selectedDeckIds_.empty()) {
+        BuildDefaultDeckForLevel(activeLevelCfg_, 1);
+    }
+
     flyingCards_.clear();
     enemyPreviewModalOpen_ = false;
     readyPreviewPage_ = 0;
     readyQuitConfirmOpen_ = false;
+    readyGuideConfirmOpen_ = false;
     towerConfirmOpen_ = false;
-    worldMapModalOpen_ = false;
+    CloseWorldMapModal();
     campPortModalOpen_ = false;
+    campPortClosing_ = false;
     townPanels_.Close();
+    battleBgmSilencedForPause_ = false;
+    SyncSettingsFromSave();
     battleStartAnimTicks_ = 0;
     deckFirstVisibleSlot_ = 0;
     readyPoolScrollY_ = 0.0f;
+    prevReadyPoolScrollY_ = 0.0f;
     readyPoolScrollTargetY_ = 0.0f;
-    PrefetchActiveLevelAssets();
-    if (!StartBattle(true)) {
-        room_ = RoomId::Ready;
-        roomFadeTicks_ = 14;
-        if (audio_) audio_->PlayBgm("mus_readyroom", 0.55f, true);
+    readyPoolTouchDragging_ = false;
+    readyScrollbarDragging_ = false;
+    if (!selectedDeckIds_.empty()) {
+        inspectedCardId_ = selectedDeckIds_.front();
     }
+    if (!inRoomTransCallback_) {
+        roomTransMode_ = 0;
+        roomTransElapsed_ = 0.0f;
+        roomTransAction_ = nullptr;
+    }
+    room_ = RoomId::Ready;
+    roomFadeTicks_ = (!inRoomTransCallback_ && GetUiAnimLevel() >= 1) ? 14 : 0;
+    PrefetchActiveLevelAssets();
+    RefreshTaskTipMode();
+    if (audio_) audio_->PlayBgm("mus_readyroom", 0.55f, true);
     ShowToast("已载入实验室自定义关卡：" + activeBattleNode_.name, 140);
 }
 
 bool FvmGameApp::StartBattle(bool interactivePlayerPlacement) {
     if (!levelLoaded_ || selectedDeckIds_.empty()) return false;
 
+    // Persist active selected deck across battles (upstream obj_battlestart_button parity).
+    saveData_.activeDeck = selectedDeckIds_;
+
     // Apply active Cookbook recipe stat bonuses to BattleWorld card definitions!
     progression_.ApplyBonusesToBattleWorld(battle_, catalog_, saveData_);
 
+    const int maxDeckSlots = std::clamp(progression_.GetMaxDeckSlots(saveData_), 1,
+                                        ProgressionSystem::kAbsoluteMaxDeckSlots);
     std::vector<CardSlotSelection> deck;
-    deck.reserve(selectedDeckIds_.size());
+    deck.reserve(std::min(selectedDeckIds_.size(), static_cast<size_t>(maxDeckSlots)));
     for (const auto& cid : selectedDeckIds_) {
+        if (static_cast<int>(deck.size()) >= maxDeckSlots) break;
         const CardDef* def = battle_.FindCardDef(cid);
         if (!def) def = catalog_.FindCard(cid);
         if (!def) continue;
 
-        int star = 3;
+        int star = 0;
         int shape = 0;
         int maxShape = 0;
         QuerySavedCardStarShape(cid, star, shape, maxShape);
@@ -1367,25 +1849,28 @@ bool FvmGameApp::StartBattle(bool interactivePlayerPlacement) {
 
     BattleEventBus::Instance().Clear();
     activeVfx_.clear();
+    dyingEnemies_.clear();
+    armorDrops_.clear();
     flyingFlames_.clear();
     floatingLabels_.clear();
+    hugeWaveBannerActive_ = false;
+    hugeWaveBannerElite_ = false;
+    hugeWaveBannerTimer_ = 0;
+    hugeWaveBannerScale_ = 0.2f;
+    hugeWaveBannerAlpha_ = 0.0f;
     ClearBattleInterpolation();
 
     const uint32_t seed = static_cast<uint32_t>(20261215u + appTick_);
     LevelConfig battleCfg = activeLevelCfg_;
-    const int difficulty = progression_.GetGameDifficulty(saveData_);
-    const float difficultyHpMul = (difficulty <= 0) ? 0.8f : ((difficulty >= 3) ? 1.2f : 1.0f);
-    if (std::fabs(difficultyHpMul - 1.0f) > 0.001f) {
-        for (auto& wave : battleCfg.waves) {
-            for (auto& sub : wave.subwaves) {
-                for (auto& sp : sub.spawns) {
-                    sp.hpMultiplier *= difficultyHpMul;
-                }
-            }
-        }
+    const int difficulty = std::clamp(progression_.GetGameDifficulty(saveData_), 0, 3);
+    if (difficulty <= 0) {
+        battleCfg.startingFlame += 150;
     }
+    // Single-settlement difficulty rules inside BattleWorld (no pre-multiplied sp.hpMultiplier!).
     battle_.InitializeLevel(battleCfg, deck, seed);
-    battle_.SetDifficultyHpRatio(hardMode_ ? 0.5f : 0.2f);
+    SpriteAnimSystem::ConfigureBattleSessionRules(
+        battle_, saveData_.eliteUnlocked || isCustomLabBattle_, difficulty, returnToTowerCake_);
+    battle_.SetDifficultyHpRatio(difficulty >= 2 ? 0.5f : 0.2f);
 
     const std::string hazardMapId = isCustomLabBattle_
         ? "laboratory"
@@ -1426,6 +1911,10 @@ bool FvmGameApp::StartBattle(bool interactivePlayerPlacement) {
     pointerStartedOnSlot_ = false;
     flameWarningTicks_ = 0;
     flamePopTicks_ = 0;
+    battleShakeTicks_ = 0;
+    screenFlashTicks_ = 0;
+    screenFlashMaxTicks_ = 20;
+    screenFlashRgb_ = 0xFFFFFF00u;
     pauseMenuOpen_ = false;
     pauseConfirmMode_ = 0;
     settlementHandled_ = false;
@@ -1438,17 +1927,42 @@ bool FvmGameApp::StartBattle(bool interactivePlayerPlacement) {
     lastVictorySummary_ = LevelVictorySummary{};
     battleStartAnimTicks_ = 0;
     lastMusicPhase_ = 0;
+    lastProgressWave_ = 0;
+    waveProgressTicks_ = 0;
+    battleBgmSilencedForPause_ = false;
+    SyncSettingsFromSave();
+    pendingBattleGuideTip_.clear();
+    battleGuideTipDelayTicks_ = 0;
+    if (!isCustomLabBattle_) {
+        if (activeBattleNode_.id == "aloe_dune_night") {
+            pendingBattleGuideTip_ = "使用防风草沙拉抵御龙卷风";
+            battleGuideTipDelayTicks_ = 60;
+        } else if (activeBattleNode_.id == "hippophae_oasis") {
+            pendingBattleGuideTip_ = "使用换气扇吹散沙尘暴";
+            battleGuideTipDelayTicks_ = 60;
+        }
+    }
+    if (!inRoomTransCallback_) {
+        roomTransMode_ = 0;
+        roomTransElapsed_ = 0.0f;
+        roomTransAction_ = nullptr;
+    }
     room_ = RoomId::Battle;
-    roomFadeTicks_ = 14;
+    roomFadeTicks_ = (!inRoomTransCallback_ && GetUiAnimLevel() >= 1) ? 14 : 0;
     RefreshTaskTipMode();
-    ShowToast(activeBattleNode_.name + " · 准备迎战鼠军！", 150);
+    if (!isCustomLabBattle_) {
+        statusBanner_.clear();
+        statusBannerTimer_ = 0;
+    }
     UpdateBattleMusic();
+    SyncBattleBgmPauseState();
     if (initialized_) PersistSave();
     return true;
 }
 
 void FvmGameApp::OnBackground() {
-    if (room_ == RoomId::Battle && battle_.GetOutcome() == BattleOutcome::InProgress) {
+    if (room_ == RoomId::Battle && battle_.GetOutcome() == BattleOutcome::InProgress &&
+        progression_.GetConfigFlag(saveData_, "cfg_lose_focus_pause", true)) {
         battle_.SetPaused(true);
     }
     PersistSave();
@@ -1463,15 +1977,67 @@ void FvmGameApp::OnLowMemory() {
 void FvmGameApp::SetPaused(bool paused) {
     if (awaitingInitialPlayerPlacement_ && room_ == RoomId::Battle) {
         battle_.SetPaused(true);
+        SyncBattleBgmPauseState();
         return;
     }
     battle_.SetPaused(paused);
+    SyncBattleBgmPauseState();
+}
+
+int32_t FvmGameApp::GetShovelHotkeyCode() const {
+    return NormalizeAppKeyCode(progression_.GetConfigInt(saveData_, "cfg_key_shovel", kKeyTab));
+}
+
+int32_t FvmGameApp::GetSlotHotkeyCode(int slotIdx0to20) const {
+    if (slotIdx0to20 < 0 || slotIdx0to20 >= 21) return 0;
+    const std::string cfgKey = "cfg_key_slot_" + std::to_string(slotIdx0to20 + 1);
+    return NormalizeAppKeyCode(
+        progression_.GetConfigInt(saveData_, cfgKey, kDefaultSlotHotkeys[slotIdx0to20]));
+}
+
+std::string FvmGameApp::GetSlotHotkeyLabel(int slotIdx0to20) const {
+    return FormatHotkeyCodeLabel(GetSlotHotkeyCode(slotIdx0to20));
+}
+
+bool FvmGameApp::MatchesHotkeyCode(int32_t pressedKeyCode, int32_t boundKeyCode) const {
+    if (pressedKeyCode <= 0 || boundKeyCode <= 0) return false;
+    return NormalizeAppKeyCode(pressedKeyCode) == NormalizeAppKeyCode(boundKeyCode);
+}
+
+int FvmGameApp::MatchPressedSlotHotkey(int32_t pressedKeyCode, int maxSlots) const {
+    if (pressedKeyCode <= 0) return -1;
+    const int cap = std::clamp(maxSlots, 0, 21);
+    const int32_t normPressed = NormalizeAppKeyCode(pressedKeyCode);
+    for (int i = 0; i < cap; ++i) {
+        if (GetSlotHotkeyCode(i) == normPressed) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void FvmGameApp::SyncBattleBgmPauseState() {
+    if (!audio_) return;
+    const bool shouldSilence =
+        (room_ == RoomId::Battle &&
+         battle_.GetOutcome() == BattleOutcome::InProgress &&
+         battle_.IsPaused() &&
+         !awaitingInitialPlayerPlacement_ &&
+         !townPanels_.IsOpen());
+    if (shouldSilence && !battleBgmSilencedForPause_) {
+        audio_->SetBgmVolume(0.0f);
+        battleBgmSilencedForPause_ = true;
+    } else if (!shouldSilence && battleBgmSilencedForPause_) {
+        battleBgmSilencedForPause_ = false;
+        const float bgm = std::clamp(progression_.GetConfigFloat(saveData_, "cfg_bgm_vol", 0.85f), 0.0f, 1.0f);
+        audio_->SetBgmVolume(bgm);
+    }
 }
 
 bool FvmGameApp::CanConsumeBack() const {
     if (!initialized_) return false;
     if (townPanels_.IsOpen() || enemyPreviewModalOpen_ || campPortModalOpen_ ||
-        worldMapModalOpen_ || islandNoticeOpen_) {
+        worldMapModalOpen_ || islandNoticeOpen_ || readyGuideConfirmOpen_) {
         return true;
     }
     return room_ != RoomId::Menu;
@@ -1482,6 +2048,7 @@ bool FvmGameApp::HandleBackNavigation() {
     if (townPanels_.IsOpen()) {
         townPanels_.HandleBack();
         if (!townPanels_.IsOpen()) RefreshTaskTipMode();
+        SyncBattleBgmPauseState();
         return true;
     }
     if (islandNoticeOpen_) {
@@ -1494,16 +2061,21 @@ bool FvmGameApp::HandleBackNavigation() {
     }
     if (campPortModalOpen_) {
         campPortModalOpen_ = false;
+        campPortClosing_ = false;
         campPortCloseCountdown_ = 0;
         campPortPendingMapId_.clear();
         return true;
     }
     if (worldMapModalOpen_) {
-        worldMapModalOpen_ = false;
+        CloseWorldMapModal();
         return true;
     }
     if (room_ == RoomId::TowerCake && towerConfirmOpen_) {
         towerConfirmOpen_ = false;
+        return true;
+    }
+    if (room_ == RoomId::Ready && readyGuideConfirmOpen_) {
+        readyGuideConfirmOpen_ = false;
         return true;
     }
     if (room_ == RoomId::Ready && readyQuitConfirmOpen_) {
@@ -1512,7 +2084,11 @@ bool FvmGameApp::HandleBackNavigation() {
     }
     if (room_ == RoomId::Battle) {
         if (battle_.GetOutcome() != BattleOutcome::InProgress) {
-            ExitBattleToOrigin();
+            if (battle_.GetOutcome() == BattleOutcome::Defeat && !isCustomLabBattle_) {
+                ReturnToReadyRoomFromDefeat();
+            } else {
+                ExitBattleToOrigin();
+            }
         } else if (pauseConfirmMode_ != 0) {
             pauseConfirmMode_ = 0;
         } else {
@@ -1522,8 +2098,14 @@ bool FvmGameApp::HandleBackNavigation() {
         return true;
     }
     if (room_ == RoomId::Ready) {
-        if (returnToTowerCake_) EnterTowerCake();
-        else EnterMap();
+        if (isCustomLabBattle_) {
+            EnterMenu();
+            townPanels_.Open(TownPanelKind::Laboratory);
+        } else if (returnToTowerCake_) {
+            EnterTowerCake();
+        } else {
+            EnterMap();
+        }
         return true;
     }
     if (room_ == RoomId::Map || room_ == RoomId::TowerCake) {
@@ -1550,6 +2132,7 @@ bool FvmGameApp::TryHandleTownBottomDockClick(const InputState& input, float anc
     for (const auto& d : items) {
         if (SpriteBounds(d.spr, anchorX + d.ox, anchorY + d.oy, d.sc, d.sc).Contains(input.mouseX, input.mouseY)) {
             if (audio_) audio_->PlaySfx("snd_button", 0.80f);
+            if (room_ == RoomId::Ready) StopReadyPoolScrollMomentum();
             if (initialized_) PersistSave();
             townPanels_.Open(d.kind, inspectedCardId_);
             return true;
@@ -1558,8 +2141,9 @@ bool FvmGameApp::TryHandleTownBottomDockClick(const InputState& input, float anc
     if (SpriteBounds("spr_quit_btn", anchorX + 35.0f, anchorY - 5.0f, 0.90f, 0.90f).Contains(input.mouseX, input.mouseY)) {
         if (audio_) audio_->PlaySfx("snd_button", 0.78f);
         if (room_ == RoomId::Map || room_ == RoomId::TowerCake) {
-            EnterMenu();
+            StartRoomTransition([this]() { EnterMenu(); });
         } else if (room_ == RoomId::Ready) {
+            StopReadyPoolScrollMomentum();
             readyQuitConfirmOpen_ = true;
             if (initialized_) PersistSave();
         } else {
@@ -1574,8 +2158,28 @@ bool FvmGameApp::TryHandleTownBottomDockClick(const InputState& input, float anc
 bool FvmGameApp::TickWorldMapModal(const InputState& input) {
     if (!worldMapModalOpen_) return false;
 
+    if (GetUiAnimLevel() <= 0) {
+        if (worldMapClosing_) {
+            CloseWorldMapModal();
+            return true;
+        }
+        worldMapAnimProgress_ = 1.0f;
+        worldMapAnimElapsed_ = kModalOpenSec;
+    } else {
+        const float dur = worldMapClosing_ ? kModalCloseSec : kModalOpenSec;
+        worldMapAnimElapsed_ += 1.0f / 60.0f;
+        const float p = std::clamp(worldMapAnimElapsed_ / dur, 0.0f, 1.0f);
+        worldMapAnimProgress_ = worldMapClosing_ ? (1.0f - EaseOutCubic(p)) : EaseOutCubic(p);
+        if (worldMapClosing_) {
+            if (p >= 1.0f) {
+                CloseWorldMapModal();
+            }
+            return true;
+        }
+    }
+
     if (input.lastKeyCode == kKeyEsc || input.rightPressed) {
-        worldMapModalOpen_ = false;
+        RequestCloseWorldMapModal();
         if (audio_) audio_->PlaySfx("snd_button", 0.75f);
         return true;
     }
@@ -1585,7 +2189,7 @@ bool FvmGameApp::TickWorldMapModal(const InputState& input) {
     // Original close button: spr_world_map_close_btn @(960+620, 540-410) @1.8
     if (SpriteBounds("spr_world_map_close_btn", 1580.0f, 130.0f, 1.8f, 1.8f)
             .Contains(input.mouseX, input.mouseY)) {
-        worldMapModalOpen_ = false;
+        RequestCloseWorldMapModal();
         if (audio_) audio_->PlaySfx("snd_button", 0.78f);
         return true;
     }
@@ -1594,28 +2198,29 @@ bool FvmGameApp::TickWorldMapModal(const InputState& input) {
     if (SpriteBounds("spr_world_map_btn", 975.0f, 380.0f, 1.8f, 1.8f)
             .Contains(input.mouseX, input.mouseY)) {
         if (audio_) audio_->PlaySfx("snd_button", 0.85f);
-        worldMapModalOpen_ = false;
-        EnterMenu();
+        CloseWorldMapModal();
+        StartRoomTransition([this]() { EnterMenu(); });
         return true;
     }
 
     auto jumpToChapter = [this](const char* mapId, const char* name, int reqLv) {
-        const bool unlocked = progression_.IsShowcaseUnlocked(saveData_, catalog_) ||
-                              saveData_.playerLevel >= reqLv ||
-                              progression_.IsMapUnlocked(saveData_, mapId);
+        const bool unlocked = IsChapterAccessible(mapId);
         if (!unlocked) {
             if (audio_) audio_->PlaySfx("snd_button", 0.65f);
             ShowToast("达到 Lv." + std::to_string(reqLv) + " 解锁【" + name + "】", 145);
             return;
         }
         if (audio_) audio_->PlaySfx("snd_button", 0.88f);
-        worldMapModalOpen_ = false;
-        if (std::strcmp(mapId, "tower_cake") == 0) {
-            EnterTowerCake();
-        } else {
-            SelectMap(mapId);
-            EnterMap();
-        }
+        const std::string targetId = mapId;
+        CloseWorldMapModal();
+        StartRoomTransition([this, targetId]() {
+            if (targetId == "tower_cake") {
+                EnterTowerCake();
+            } else {
+                SelectMap(targetId);
+                EnterMap();
+            }
+        });
     };
 
     // 7 original chapter buttons (desert_trip lives only inside obj_camp_port_menu).
@@ -1633,40 +2238,51 @@ bool FvmGameApp::TickWorldMapModal(const InputState& input) {
 void FvmGameApp::RenderWorldMapModal() {
     if (!worldMapModalOpen_ || !renderer_) return;
 
+    const float pnlO = (GetUiAnimLevel() >= 1) ? std::clamp(worldMapAnimProgress_, 0.0f, 1.0f) : 1.0f;
+    if (pnlO <= 0.004f) return;
+    const float slideY = (1.0f - pnlO) * kModalSlidePx;
+
     SpriteDrawCmd veil{};
     veil.x = 0.0f; veil.y = 0.0f;
     veil.w = kLogicalWidth; veil.h = kLogicalHeight;
-    veil.color = {0.0f, 0.0f, 0.0f, 0.5f};
+    veil.color = {0.0f, 0.0f, 0.0f, 0.5f * pnlO};
     veil.depth = -260.0f;
     renderer_->Submit(veil);
 
     if (sprites_) {
-        sprites_->DrawSprite("spr_world_map_menu", 0, 960.0f, 540.0f, 0.90f, 0.90f, 0.0f, ColorRGBA::White(), -270.0f);
-        sprites_->DrawSprite("spr_world_map_name", 0, 1005.0f, 570.0f, 1.80f, 1.80f, 0.0f, ColorRGBA::White(), -274.0f);
+        const ColorRGBA whitePnl{1.0f, 1.0f, 1.0f, pnlO};
+        sprites_->DrawSprite("spr_world_map_menu", 0, 960.0f, 540.0f + slideY, 0.90f, 0.90f, 0.0f, whitePnl, -270.0f);
+        sprites_->DrawSprite("spr_world_map_name", 0, 1005.0f, 570.0f + slideY, 1.80f, 1.80f, 0.0f, whitePnl, -274.0f);
 
         for (const auto& hs : kWorldMapHotspots) {
-            const bool hov = SpriteBounds(hs.sprite, hs.cx, hs.cy, hs.scale, hs.scale)
+            const bool hov = !worldMapClosing_ &&
+                             SpriteBounds(hs.sprite, hs.cx, hs.cy, hs.scale, hs.scale)
                                  .Contains(lastInput_.mouseX, lastInput_.mouseY);
-            const bool unlocked = progression_.IsShowcaseUnlocked(saveData_, catalog_) ||
-                                  saveData_.playerLevel >= hs.reqLevel ||
-                                  progression_.IsMapUnlocked(saveData_, hs.mapId);
-            const ColorRGBA tint = unlocked
+            const bool unlocked = IsChapterAccessible(hs.mapId);
+            ColorRGBA tint = unlocked
                 ? (hov ? ColorRGBA{1.0f, 0.96f, 0.78f, 1.0f} : ColorRGBA::White())
                 : ColorRGBA{0.55f, 0.55f, 0.60f, 0.78f};
-            sprites_->DrawSprite(hs.sprite, 0, hs.cx, hs.cy, hs.scale, hs.scale, 0.0f, tint, -272.0f);
+            tint.a *= pnlO;
+            sprites_->DrawSprite(hs.sprite, 0, hs.cx, hs.cy + slideY, hs.scale, hs.scale, 0.0f, tint, -272.0f);
         }
 
         // Center Delicious Town landmark button
-        const bool townHov = SpriteBounds("spr_world_map_btn", 975.0f, 380.0f, 1.8f, 1.8f)
+        const bool townHov = !worldMapClosing_ &&
+                             SpriteBounds("spr_world_map_btn", 975.0f, 380.0f, 1.8f, 1.8f)
                                  .Contains(lastInput_.mouseX, lastInput_.mouseY);
-        sprites_->DrawSprite("spr_world_map_btn", 0, 975.0f, 380.0f, 1.8f, 1.8f, 0.0f,
-                             townHov ? ColorRGBA{1.0f, 0.96f, 0.78f, 1.0f} : ColorRGBA::White(), -273.0f);
+        ColorRGBA townTint = townHov ? ColorRGBA{1.0f, 0.96f, 0.78f, 1.0f} : ColorRGBA::White();
+        townTint.a *= pnlO;
+        sprites_->DrawSprite("spr_world_map_btn", 0, 975.0f, 380.0f + slideY, 1.8f, 1.8f, 0.0f,
+                             townTint, -273.0f);
 
         // Original close button
-        const bool closeHov = SpriteBounds("spr_world_map_close_btn", 1580.0f, 130.0f, 1.8f, 1.8f)
+        const bool closeHov = !worldMapClosing_ &&
+                              SpriteBounds("spr_world_map_close_btn", 1580.0f, 130.0f, 1.8f, 1.8f)
                                   .Contains(lastInput_.mouseX, lastInput_.mouseY);
-        sprites_->DrawSprite("spr_world_map_close_btn", 0, 1580.0f, 130.0f, 1.8f, 1.8f, 0.0f,
-                             closeHov ? ColorRGBA{1.0f, 0.92f, 0.72f, 1.0f} : ColorRGBA::White(), -280.0f);
+        ColorRGBA closeTint = closeHov ? ColorRGBA{1.0f, 0.92f, 0.72f, 1.0f} : ColorRGBA::White();
+        closeTint.a *= pnlO;
+        sprites_->DrawSprite("spr_world_map_close_btn", 0, 1580.0f, 130.0f + slideY, 1.8f, 1.8f, 0.0f,
+                             closeTint, -280.0f);
     }
 }
 
@@ -1678,6 +2294,7 @@ bool FvmGameApp::TickCampPortModal(const InputState& input) {
             const std::string targetMap = campPortPendingMapId_;
             campPortPendingMapId_.clear();
             campPortModalOpen_ = false;
+            campPortClosing_ = false;
             if (!targetMap.empty()) {
                 SelectMap(targetMap);
                 EnterMap();
@@ -1685,10 +2302,32 @@ bool FvmGameApp::TickCampPortModal(const InputState& input) {
         }
         return true;
     }
+
+    if (GetUiAnimLevel() <= 0) {
+        if (campPortClosing_) {
+            campPortModalOpen_ = false;
+            campPortClosing_ = false;
+            campPortAnimProgress_ = 1.0f;
+            return true;
+        }
+        campPortAnimProgress_ = 1.0f;
+        campPortAnimElapsed_ = kModalOpenSec;
+    } else {
+        const float dur = campPortClosing_ ? kModalCloseSec : kModalOpenSec;
+        campPortAnimElapsed_ += 1.0f / 60.0f;
+        const float p = std::clamp(campPortAnimElapsed_ / dur, 0.0f, 1.0f);
+        campPortAnimProgress_ = campPortClosing_ ? (1.0f - EaseOutCubic(p)) : EaseOutCubic(p);
+        if (campPortClosing_) {
+            if (p >= 1.0f) {
+                campPortModalOpen_ = false;
+                campPortClosing_ = false;
+            }
+            return true;
+        }
+    }
+
     if (input.lastKeyCode == kKeyEsc || input.rightPressed) {
-        campPortModalOpen_ = false;
-        campPortCloseCountdown_ = 0;
-        campPortPendingMapId_.clear();
+        RequestCloseCampPortModal();
         if (audio_) audio_->PlaySfx("snd_button", 0.75f);
         return true;
     }
@@ -1697,9 +2336,7 @@ bool FvmGameApp::TickCampPortModal(const InputState& input) {
     // Close button: spr_camp_port_close_btn @(960+780, 540-480) @1.8
     if (SpriteBounds("spr_camp_port_close_btn", 1740.0f, 60.0f, 1.8f, 1.8f)
             .Contains(input.mouseX, input.mouseY)) {
-        campPortModalOpen_ = false;
-        campPortCloseCountdown_ = 0;
-        campPortPendingMapId_.clear();
+        RequestCloseCampPortModal();
         if (audio_) audio_->PlaySfx("snd_button", 0.78f);
         return true;
     }
@@ -1742,32 +2379,39 @@ bool FvmGameApp::TickCampPortModal(const InputState& input) {
 
 void FvmGameApp::RenderCampPortModal() {
     if (!campPortModalOpen_ || !sprites_) return;
+    const float pnlO = (GetUiAnimLevel() >= 1) ? std::clamp(campPortAnimProgress_, 0.0f, 1.0f) : 1.0f;
+    if (pnlO <= 0.004f) return;
+    const float slideY = (1.0f - pnlO) * kModalSlidePx;
+    const ColorRGBA whitePnl{1.0f, 1.0f, 1.0f, pnlO};
+
     if (renderer_) {
         SpriteDrawCmd veil{};
         veil.x = 0.0f; veil.y = 0.0f;
         veil.w = kLogicalWidth; veil.h = kLogicalHeight;
-        veil.color = {0.0f, 0.0f, 0.0f, 0.5f};
+        veil.color = {0.0f, 0.0f, 0.0f, 0.5f * pnlO};
         veil.depth = -260.0f;
         renderer_->Submit(veil);
     }
-    sprites_->DrawSprite("spr_camp_port_bg", 0, 960.0f, 540.0f, 1.0f, 1.0f, 0.0f, ColorRGBA::White(), -270.0f);
+    sprites_->DrawSprite("spr_camp_port_bg", 0, 960.0f, 540.0f + slideY, 1.0f, 1.0f, 0.0f, whitePnl, -270.0f);
 
-    const bool desHov = SpriteBounds("spr_camp_port_desert_btn", 370.0f, 650.0f, 1.8f, 1.8f)
+    const bool desHov = !campPortClosing_ &&
+                        SpriteBounds("spr_camp_port_desert_btn", 370.0f, 650.0f, 1.8f, 1.8f)
                             .Contains(lastInput_.mouseX, lastInput_.mouseY);
-    sprites_->DrawSprite("spr_camp_port_desert_btn", desHov ? 1 : 0, 370.0f, 650.0f,
-                         1.8f, 1.8f, 0.0f, ColorRGBA::White(), -274.0f);
+    sprites_->DrawSprite("spr_camp_port_desert_btn", desHov ? 1 : 0, 370.0f, 650.0f + slideY,
+                         1.8f, 1.8f, 0.0f, whitePnl, -274.0f);
 
     const bool snowUnlocked =
         progression_.IsShowcaseUnlocked(saveData_, catalog_) || saveData_.playerLevel >= 20;
-    const bool snowHov = SpriteBounds("spr_camp_port_snowymountain_btn", 720.0f, 250.0f, 1.8f, 1.8f)
+    const bool snowHov = !campPortClosing_ &&
+                         SpriteBounds("spr_camp_port_snowymountain_btn", 720.0f, 250.0f, 1.8f, 1.8f)
                              .Contains(lastInput_.mouseX, lastInput_.mouseY);
     sprites_->DrawSprite("spr_camp_port_snowymountain_btn",
-                         snowUnlocked && snowHov ? 1 : 0, 720.0f, 250.0f, 1.8f, 1.8f, 0.0f,
-                         snowUnlocked ? ColorRGBA::White() : ColorRGBA{0.6f, 0.6f, 0.6f, 1.0f},
+                         snowUnlocked && snowHov ? 1 : 0, 720.0f, 250.0f + slideY, 1.8f, 1.8f, 0.0f,
+                         snowUnlocked ? whitePnl : ColorRGBA{0.6f, 0.6f, 0.6f, pnlO},
                          -274.0f);
     if (!snowUnlocked) {
-        sprites_->DrawSprite("spr_camp_port_lock", 0, 720.0f, 250.0f, 1.8f, 1.8f, 0.0f,
-                             ColorRGBA::White(), -275.0f);
+        sprites_->DrawSprite("spr_camp_port_lock", 0, 720.0f, 250.0f + slideY, 1.8f, 1.8f, 0.0f,
+                             whitePnl, -275.0f);
     }
 
     const char* lockBtns[2] = {
@@ -1777,16 +2421,17 @@ void FvmGameApp::RenderCampPortModal() {
     const float lockXs[2] = {1190.0f, 1500.0f};
     const float lockYs[2] = {580.0f, 310.0f};
     for (int i = 0; i < 2; ++i) {
-        sprites_->DrawSprite(lockBtns[i], 0, lockXs[i], lockYs[i], 1.8f, 1.8f, 0.0f,
-                             {0.6f, 0.6f, 0.6f, 1.0f}, -274.0f);
-        sprites_->DrawSprite("spr_camp_port_lock", 0, lockXs[i], lockYs[i], 1.8f, 1.8f, 0.0f,
-                             ColorRGBA::White(), -275.0f);
+        sprites_->DrawSprite(lockBtns[i], 0, lockXs[i], lockYs[i] + slideY, 1.8f, 1.8f, 0.0f,
+                             {0.6f, 0.6f, 0.6f, pnlO}, -274.0f);
+        sprites_->DrawSprite("spr_camp_port_lock", 0, lockXs[i], lockYs[i] + slideY, 1.8f, 1.8f, 0.0f,
+                             whitePnl, -275.0f);
     }
 
-    const bool clHov = SpriteBounds("spr_camp_port_close_btn", 1740.0f, 60.0f, 1.8f, 1.8f)
+    const bool clHov = !campPortClosing_ &&
+                       SpriteBounds("spr_camp_port_close_btn", 1740.0f, 60.0f, 1.8f, 1.8f)
                            .Contains(lastInput_.mouseX, lastInput_.mouseY);
-    sprites_->DrawSprite("spr_camp_port_close_btn", clHov ? 1 : 0, 1740.0f, 60.0f, 1.8f, 1.8f,
-                         0.0f, ColorRGBA::White(), -278.0f);
+    sprites_->DrawSprite("spr_camp_port_close_btn", clHov ? 1 : 0, 1740.0f, 60.0f + slideY, 1.8f, 1.8f,
+                         0.0f, whitePnl, -278.0f);
 }
 
 // ==================== Per-Frame Logic ====================
@@ -1802,16 +2447,35 @@ void FvmGameApp::Tick(const InputState& input, double currentFps, const std::str
     if (statusBannerTimer_ > 0) --statusBannerTimer_;
     if (roomFadeTicks_ > 0) --roomFadeTicks_;
 
+    StepRoomTransition();
+    if (roomTransMode_ == 1) {
+        return;
+    }
+
+    // v3.2.0 anti-double-click guard after closing a quit/confirm dialog: swallow rapid
+    // second clicks landing inside the confirm dialog area so they cannot penetrate into
+    // underlying map bubbles or trigger a second quit.
+    if (quitConfirmClickLockTicks_ > 0) {
+        --quitConfirmClickLockTicks_;
+        if (input.leftPressed &&
+            Rect{715.0f, 391.0f, 490.0f, 297.0f}.Contains(input.mouseX, input.mouseY)) {
+            return;
+        }
+    }
+
     if (input.lastKeyCode == kKeyF3) {
         showPerfBadge_ = !showPerfBadge_;
         ShowToast(showPerfBadge_ ? "已开启性能监控徽标" : "已隐藏性能监控徽标", 100);
         if (audio_) audio_->PlaySfx("snd_button", 0.75f);
     }
 
-    // Modal overlays consume input cleanly before underlying room
+    // Modal overlays consume input cleanly before underlying room (v3.1.2: wheel never leaks into Ready Room pool)
     if (townPanels_.IsOpen()) {
+        if (room_ == RoomId::Ready) StopReadyPoolScrollMomentum();
+        SyncBattleBgmPauseState();
         townPanels_.Tick(input, appTick_);
         if (!townPanels_.IsOpen()) RefreshTaskTipMode();
+        SyncBattleBgmPauseState();
         return;
     }
     if (islandNoticeOpen_) {
@@ -1848,13 +2512,13 @@ void FvmGameApp::TickMenu(const InputState& input) {
     if (input.leftPressed) {
         if (worldMapBounds.Contains(input.mouseX, input.mouseY)) {
             if (audio_) audio_->PlaySfx("snd_button", 0.85f);
-            worldMapModalOpen_ = true;
+            OpenWorldMapModalAnimated();
             if (initialized_) PersistSave();
             return;
         }
         if (startBounds.Contains(input.mouseX, input.mouseY)) {
             if (audio_) audio_->PlaySfx("snd_button", 0.85f);
-            EnterMap();
+            StartRoomTransition([this]() { EnterMap(); });
             return;
         }
         if (labBtn.Contains(input.mouseX, input.mouseY)) {
@@ -1865,10 +2529,15 @@ void FvmGameApp::TickMenu(const InputState& input) {
         }
         for (const auto& b : kTownBuildingHotspots) {
             if (!Rect{b.x, b.y, b.w, b.h}.Contains(input.mouseX, input.mouseY)) continue;
+            if (b.action == 0 && !IsChapterAccessible("tower_cake")) {
+                if (audio_) audio_->PlaySfx("snd_button", 0.65f);
+                ShowToast("达到 Lv.8 解锁【魔塔蛋糕】", 145);
+                return;
+            }
             if (audio_) audio_->PlaySfx("snd_button", 0.85f);
             if (initialized_) PersistSave();
             if (b.action == 0) {
-                EnterTowerCake();
+                StartRoomTransition([this]() { EnterTowerCake(); });
             } else if (b.action == 1) {
                 townPanels_.Open(TownPanelKind::Craft, inspectedCardId_);
             } else if (b.action == 2) {
@@ -1886,7 +2555,7 @@ void FvmGameApp::TickMenu(const InputState& input) {
 
     if (input.lastKeyCode == kKeyEnter) {
         if (audio_) audio_->PlaySfx("snd_button", 0.85f);
-        EnterMap();
+        StartRoomTransition([this]() { EnterMap(); });
     }
 }
 
@@ -1899,7 +2568,7 @@ void FvmGameApp::TickMap(const InputState& input) {
 
     if (input.rightPressed || input.lastKeyCode == kKeyEsc) {
         if (audio_) audio_->PlaySfx("snd_button", 0.8f);
-        EnterMenu();
+        StartRoomTransition([this]() { EnterMenu(); });
         return;
     }
 
@@ -1918,7 +2587,7 @@ void FvmGameApp::TickMap(const InputState& input) {
 
     if (worldMapBounds.Contains(input.mouseX, input.mouseY)) {
         if (audio_) audio_->PlaySfx("snd_button", 0.85f);
-        worldMapModalOpen_ = true;
+        OpenWorldMapModalAnimated();
         if (initialized_) PersistSave();
         return;
     }
@@ -1939,8 +2608,13 @@ void FvmGameApp::TickMap(const InputState& input) {
             selectedNodeIdx_ = static_cast<int>(i);
 
             if (n.id == "tower_cake") {
+                if (!IsChapterAccessible("tower_cake")) {
+                    if (audio_) audio_->PlaySfx("snd_button", 0.65f);
+                    ShowToast("达到 Lv." + std::to_string(std::max(8, n.playerLevelRequire)) + " 解锁【魔塔蛋糕】", 140);
+                    return;
+                }
                 if (audio_) audio_->PlaySfx("snd_button", 0.88f);
-                EnterTowerCake();
+                StartRoomTransition([this]() { EnterTowerCake(); });
                 return;
             }
             if (n.id == "camp_shop") {
@@ -1954,23 +2628,28 @@ void FvmGameApp::TickMap(const InputState& input) {
                 saveData_.pcMeta["camp_port_tip_done"] = "1";
                 campPortCloseCountdown_ = 0;
                 campPortPendingMapId_.clear();
-                campPortModalOpen_ = true;
+                OpenCampPortModalAnimated();
                 if (initialized_) PersistSave();
                 return;
             }
 
             const bool unlocked = sandboxAll ||
-                                  saveData_.playerLevel >= n.playerLevelRequire ||
                                   progression_.IsLevelNodeUnlocked(saveData_, currentMapId_, n.id, catalog_);
             if (!unlocked) {
                 if (audio_) audio_->PlaySfx("snd_button", 0.65f);
-                ShowToast("需要冒险家 Lv." + std::to_string(n.playerLevelRequire) + " 解锁", 140);
+                if (n.playerLevelRequire > 80) {
+                    ShowToast("暂未开放，敬请期待！", 140);
+                } else if (saveData_.playerLevel < n.playerLevelRequire) {
+                    ShowToast("达到 Lv." + std::to_string(n.playerLevelRequire) + " 解锁此关", 140);
+                } else {
+                    ShowToast("请先完成前置关卡以解锁此关", 140);
+                }
                 return;
             }
 
             returnToTowerCake_ = false;
             if (audio_) audio_->PlaySfx("snd_button", 0.85f);
-            EnterReadyRoom();
+            StartRoomTransition([this]() { EnterReadyRoom(); });
             return;
         }
     }
@@ -1991,11 +2670,13 @@ void FvmGameApp::TickTowerCake(const InputState& input) {
         const Rect cancelR{960.0f + 80.0f - 55.0f, 540.0f + 70.0f - 20.0f, 110.0f, 40.0f};
         if (confirmR.Contains(input.mouseX, input.mouseY)) {
             towerConfirmOpen_ = false;
+            quitConfirmClickLockTicks_ = 12;
             returnToTowerCake_ = true;
             if (audio_) audio_->PlaySfx("snd_button", 0.90f);
-            EnterReadyRoom();
+            StartRoomTransition([this]() { EnterReadyRoom(); });
         } else if (cancelR.Contains(input.mouseX, input.mouseY)) {
             towerConfirmOpen_ = false;
+            quitConfirmClickLockTicks_ = 12;
             if (audio_) audio_->PlaySfx("snd_button", 0.75f);
         }
         return;
@@ -2003,7 +2684,7 @@ void FvmGameApp::TickTowerCake(const InputState& input) {
 
     if (input.rightPressed || input.lastKeyCode == kKeyEsc) {
         if (audio_) audio_->PlaySfx("snd_button", 0.8f);
-        EnterMap();
+        StartRoomTransition([this]() { EnterMap(); });
         return;
     }
 
@@ -2016,7 +2697,7 @@ void FvmGameApp::TickTowerCake(const InputState& input) {
     // Close button at (1786, 68)
     if (Rect{1746.0f, 28.0f, 80.0f, 80.0f}.Contains(input.mouseX, input.mouseY)) {
         if (audio_) audio_->PlaySfx("snd_button", 0.8f);
-        EnterMap();
+        StartRoomTransition([this]() { EnterMap(); });
         return;
     }
 
@@ -2058,32 +2739,46 @@ void FvmGameApp::TickTowerCake(const InputState& input) {
     // Start Climb button at (1584, 1004)
     if (Rect{1436.0f, 954.0f, 296.0f, 100.0f}.Contains(input.mouseX, input.mouseY)) {
         if (audio_) audio_->PlaySfx("snd_button", 0.90f);
-        if (hardMode_) {
+        // Upstream obj_tower_cake_start_btn/Mouse_4.gml:3: only show high-difficulty confirm on
+        // tower_cake_35_2 at difficulty >= 3 when tower_cake_35_2 has not yet been cleared.
+        const int difficulty = progression_.GetGameDifficulty(saveData_);
+        const bool needTowerConfirm =
+            difficulty >= 3 &&
+            towerSelectedIdx_ >= 0 &&
+            towerSelectedIdx_ < static_cast<int>(towerNodes_.size()) &&
+            towerNodes_[static_cast<size_t>(towerSelectedIdx_)].id == "tower_cake_35_2" &&
+            saveData_.clearedLevels.count("tower_cake_35_2") == 0;
+        if (needTowerConfirm) {
             towerConfirmOpen_ = true;
             return;
         }
         returnToTowerCake_ = true;
-        EnterReadyRoom();
+        StartRoomTransition([this]() { EnterReadyRoom(); });
         return;
     }
 }
 
 void FvmGameApp::TickReady(const InputState& input) {
     prevReadyPoolScrollY_ = readyPoolScrollY_;
-    // Advance flying card animations
-    for (auto& fc : flyingCards_) {
-        ++fc.age;
+    const bool enableFlyingCards = (GetUiAnimLevel() >= 2);
+    if (!enableFlyingCards) {
+        flyingCards_.clear();
+    } else {
+        // Advance flying card animations
+        for (auto& fc : flyingCards_) {
+            ++fc.age;
+        }
+        flyingCards_.erase(
+            std::remove_if(flyingCards_.begin(), flyingCards_.end(),
+                           [](const FlyingCardAnim& f) { return f.age >= f.duration; }),
+            flyingCards_.end());
     }
-    flyingCards_.erase(
-        std::remove_if(flyingCards_.begin(), flyingCards_.end(),
-                       [](const FlyingCardAnim& f) { return f.age >= f.duration; }),
-        flyingCards_.end());
 
     // Advance start-battle button press animation
     if (battleStartAnimTicks_ > 0) {
         ++battleStartAnimTicks_;
         if (battleStartAnimTicks_ >= 12) {
-            StartBattle(true);
+            StartRoomTransition([this]() { StartBattle(true); });
         }
         return;
     }
@@ -2096,6 +2791,7 @@ void FvmGameApp::TickReady(const InputState& input) {
                                         ProgressionSystem::kAbsoluteMaxDeckSlots);
 
     if (enemyPreviewModalOpen_) {
+        StopReadyPoolScrollMomentum();
         if (input.rightPressed || input.lastKeyCode == kKeyEsc) {
             enemyPreviewModalOpen_ = false;
             if (audio_) audio_->PlaySfx("snd_button", 0.75f);
@@ -2119,7 +2815,31 @@ void FvmGameApp::TickReady(const InputState& input) {
         return;
     }
 
+    if (readyGuideConfirmOpen_) {
+        StopReadyPoolScrollMomentum();
+        if (input.rightPressed || input.lastKeyCode == kKeyEsc) {
+            readyGuideConfirmOpen_ = false;
+            if (audio_) audio_->PlaySfx("snd_button", 0.75f);
+            return;
+        }
+        if (!input.leftPressed) return;
+        const Rect confirmR{960.0f - 80.0f - 55.0f, 540.0f + 70.0f - 20.0f, 110.0f, 40.0f};
+        const Rect cancelR{960.0f + 80.0f - 55.0f, 540.0f + 70.0f - 20.0f, 110.0f, 40.0f};
+        if (confirmR.Contains(input.mouseX, input.mouseY)) {
+            readyGuideConfirmOpen_ = false;
+            quitConfirmClickLockTicks_ = 12;
+            battleStartAnimTicks_ = 1;
+            if (audio_) audio_->PlaySfx("snd_button", 0.90f);
+        } else if (cancelR.Contains(input.mouseX, input.mouseY)) {
+            readyGuideConfirmOpen_ = false;
+            quitConfirmClickLockTicks_ = 12;
+            if (audio_) audio_->PlaySfx("snd_button", 0.75f);
+        }
+        return;
+    }
+
     if (readyQuitConfirmOpen_) {
+        StopReadyPoolScrollMomentum();
         if (input.rightPressed || input.lastKeyCode == kKeyEsc) {
             readyQuitConfirmOpen_ = false;
             if (audio_) audio_->PlaySfx("snd_button", 0.75f);
@@ -2130,21 +2850,31 @@ void FvmGameApp::TickReady(const InputState& input) {
         const Rect cancelR{960.0f + 80.0f - 55.0f, 540.0f + 70.0f - 20.0f, 110.0f, 40.0f};
         if (confirmR.Contains(input.mouseX, input.mouseY)) {
             readyQuitConfirmOpen_ = false;
+            quitConfirmClickLockTicks_ = 12;
             if (audio_) audio_->PlaySfx("snd_button", 0.80f);
-            if (returnToTowerCake_) EnterTowerCake();
-            else EnterMap();
+            StartRoomTransition([this]() {
+                if (isCustomLabBattle_) {
+                    EnterMenu();
+                    townPanels_.Open(TownPanelKind::Laboratory);
+                } else if (returnToTowerCake_) {
+                    EnterTowerCake();
+                } else {
+                    EnterMap();
+                }
+            });
         } else if (cancelR.Contains(input.mouseX, input.mouseY)) {
             readyQuitConfirmOpen_ = false;
+            quitConfirmClickLockTicks_ = 12;
             if (audio_) audio_->PlaySfx("snd_button", 0.75f);
         }
         return;
     }
 
-    // Right-click on a candidate pool card cycles its unlocked evolution shape;
-    // right-click elsewhere returns to map / tower.
+    // Right-click on a multi-shape candidate pool card cycles its unlocked evolution shape;
+    // right-click elsewhere or pressing ESC opens obj_quit_confirm (upstream obj_readyroom_manager/Step_0.gml:9-23).
     if (input.rightPressed) {
         if (poolViewport.Contains(input.mouseX, input.mouseY)) {
-            bool handled = false;
+            bool handledShapeToggle = false;
             for (size_t i = 0; i < availableCardPool_.size(); ++i) {
                 const int col = static_cast<int>(i) % kReadyPoolCols;
                 const int row = static_cast<int>(i) / kReadyPoolCols;
@@ -2153,11 +2883,11 @@ void FvmGameApp::TickReady(const InputState& input) {
                 if (py < kReadyPoolClipTop || py > kReadyPoolClipBottom) continue;
                 if (!Rect{px - 40.0f, py - 46.0f, 80.0f, 92.0f}.Contains(input.mouseX, input.mouseY)) continue;
                 const std::string& cid = availableCardPool_[i];
-                inspectedCardId_ = cid;
-                int star = 3, shape = 0, maxShape = 0;
+                int star = 0, shape = 0, maxShape = 0;
                 QuerySavedCardStarShape(cid, star, shape, maxShape);
-                handled = true;
                 if (maxShape > 0) {
+                    inspectedCardId_ = cid;
+                    handledShapeToggle = true;
                     const int nextSh = (shape + 1) % (maxShape + 1);
                     if (progression_.EvolveCardShape(saveData_, cid, nextSh, catalog_)) {
                         PersistSave();
@@ -2166,23 +2896,21 @@ void FvmGameApp::TickReady(const InputState& input) {
                             ShowToast("已切换出战形态：" + cdef->GetShape(nextSh).name, 85);
                         }
                     }
-                } else {
-                    ShowToast("该卡片暂无已解锁的转职形态", 75);
                 }
                 break;
             }
-            if (handled) return;
+            if (handledShapeToggle) return;
         }
+        StopReadyPoolScrollMomentum();
+        readyQuitConfirmOpen_ = true;
         if (audio_) audio_->PlaySfx("snd_button", 0.75f);
-        if (returnToTowerCake_) EnterTowerCake();
-        else EnterMap();
         return;
     }
 
     if (input.lastKeyCode == kKeyEsc) {
+        StopReadyPoolScrollMomentum();
+        readyQuitConfirmOpen_ = true;
         if (audio_) audio_->PlaySfx("snd_button", 0.75f);
-        if (returnToTowerCake_) EnterTowerCake();
-        else EnterMap();
         return;
     }
 
@@ -2246,7 +2974,10 @@ void FvmGameApp::TickReady(const InputState& input) {
         readyPoolScrollTargetY_ = 0.0f;
     }
 
-    // Hover card inspection over visible pool & deck
+    // Hover card inspection over visible pool & deck (+ upstream Step_0.gml:43-102 hotkey card-to-slot!)
+    int hoveredPoolIndex = -1;
+    float hoveredPoolX = 0.0f;
+    float hoveredPoolY = 0.0f;
     if (!readyPoolTouchDragging_ && !readyScrollbarDragging_) {
         if (poolViewport.Contains(input.mouseX, input.mouseY)) {
             for (size_t i = 0; i < availableCardPool_.size(); ++i) {
@@ -2257,6 +2988,9 @@ void FvmGameApp::TickReady(const InputState& input) {
                 if (cy < kReadyPoolClipTop || cy > kReadyPoolClipBottom) continue;
                 if (Rect{cx - 40.0f, cy - 46.0f, 80.0f, 92.0f}.Contains(input.mouseX, input.mouseY)) {
                     inspectedCardId_ = availableCardPool_[i];
+                    hoveredPoolIndex = static_cast<int>(i);
+                    hoveredPoolX = cx;
+                    hoveredPoolY = cy;
                     break;
                 }
             }
@@ -2272,28 +3006,122 @@ void FvmGameApp::TickReady(const InputState& input) {
         }
     }
 
+    if (hoveredPoolIndex >= 0 && input.lastKeyCode > 0) {
+        const int hotSlot = MatchPressedSlotHotkey(input.lastKeyCode, maxDeckSlots);
+        if (hotSlot >= 0) {
+            const std::string cid = availableCardPool_[static_cast<size_t>(hoveredPoolIndex)];
+            int star = 0, shape = 0, maxShape = 0;
+            QuerySavedCardStarShape(cid, star, shape, maxShape);
+
+            auto existingIt = std::find(selectedDeckIds_.begin(), selectedDeckIds_.end(), cid);
+            int destSlot = hotSlot;
+            if (existingIt != selectedDeckIds_.end()) {
+                const int oldSlot = static_cast<int>(existingIt - selectedDeckIds_.begin());
+                if (oldSlot != hotSlot) {
+                    if (hotSlot < static_cast<int>(selectedDeckIds_.size())) {
+                        std::swap(selectedDeckIds_[static_cast<size_t>(oldSlot)],
+                                  selectedDeckIds_[static_cast<size_t>(hotSlot)]);
+                        destSlot = hotSlot;
+                    } else {
+                        selectedDeckIds_.erase(existingIt);
+                        selectedDeckIds_.push_back(cid);
+                        destSlot = static_cast<int>(selectedDeckIds_.size()) - 1;
+                    }
+                } else {
+                    destSlot = oldSlot;
+                }
+            } else if (hotSlot < static_cast<int>(selectedDeckIds_.size())) {
+                const std::string oldCid = selectedDeckIds_[static_cast<size_t>(hotSlot)];
+                selectedDeckIds_[static_cast<size_t>(hotSlot)] = cid;
+                destSlot = hotSlot;
+                const int hotPage = (destSlot >= 11) ? 10 : 0;
+                deckFirstVisibleSlot_ = hotPage;
+                if (enableFlyingCards) {
+                    auto pit = std::find(availableCardPool_.begin(), availableCardPool_.end(), oldCid);
+                    if (pit != availableCardPool_.end()) {
+                        const int pidx = static_cast<int>(pit - availableCardPool_.begin());
+                        int oStar = 0, oShape = 0, oMax = 0;
+                        QuerySavedCardStarShape(oldCid, oStar, oShape, oMax);
+                        const int vis = std::clamp(destSlot - deckFirstVisibleSlot_, 0, kReadyVisibleDeckCols - 1);
+                        FlyingCardAnim ret{};
+                        ret.cardId = oldCid;
+                        ret.star = oStar;
+                        ret.shape = oShape;
+                        ret.startX = kReadyDeckStartX + static_cast<float>(vis) * kReadyDeckStepX;
+                        ret.startY = kReadyDeckY;
+                        ret.targetX = kReadyPoolStartX + static_cast<float>(pidx % kReadyPoolCols) * kReadyPoolStepX;
+                        ret.targetY = std::clamp(
+                            kReadyPoolStartY + static_cast<float>(pidx / kReadyPoolCols) * kReadyPoolStepY - readyPoolScrollY_,
+                            kReadyPoolClipTop + 30.0f, kReadyPoolClipBottom - 30.0f);
+                        ret.toDeck = false;
+                        flyingCards_.push_back(ret);
+                    }
+                }
+            } else if (static_cast<int>(selectedDeckIds_.size()) < maxDeckSlots) {
+                selectedDeckIds_.push_back(cid);
+                destSlot = static_cast<int>(selectedDeckIds_.size()) - 1;
+            }
+            deckFirstVisibleSlot_ = (destSlot >= 11) ? 10 : 0;
+            if (enableFlyingCards) {
+                const int vis = std::clamp(destSlot - deckFirstVisibleSlot_, 0, kReadyVisibleDeckCols - 1);
+                FlyingCardAnim fc{};
+                fc.cardId = cid;
+                fc.star = star;
+                fc.shape = shape;
+                fc.startX = hoveredPoolX;
+                fc.startY = hoveredPoolY;
+                fc.targetX = kReadyDeckStartX + static_cast<float>(vis) * kReadyDeckStepX;
+                fc.targetY = kReadyDeckY;
+                fc.toDeck = true;
+                fc.destSlot = destSlot;
+                flyingCards_.push_back(fc);
+            }
+            if (audio_) audio_->PlaySfx("snd_button", 0.85f);
+            return;
+        }
+    }
+
     if (!input.leftPressed || suppressPoolTap) return;
 
     // Magnifying glass / Map Preview -> Enemy & BOSS Lineup Modal
     const Rect previewBtn = SpriteBounds("spr_ready_room_preview_btn", 735.0f, 455.0f, 1.0f, 1.0f);
     const Rect mapPreviewBox{136.0f, 95.0f, 634.0f, 398.0f};
     if (previewBtn.Contains(input.mouseX, input.mouseY) || mapPreviewBox.Contains(input.mouseX, input.mouseY)) {
+        StopReadyPoolScrollMomentum();
         enemyPreviewModalOpen_ = true;
         readyPreviewPage_ = 0;
         if (audio_) audio_->PlaySfx("snd_button", 0.8f);
         return;
     }
 
-    // Authentic Battle Start Button at (1680, 820) scale 1.8
+    // Authentic Battle Start Button at (1680, 820) scale 1.8 (upstream obj_battlestart_button/Mouse_4.gml:9-34)
     const Rect startBtn = SpriteBounds("spr_battlestart_button", 1680.0f, 820.0f, 1.8f, 1.8f);
     if (startBtn.Contains(input.mouseX, input.mouseY)) {
         if (selectedDeckIds_.empty()) {
             ShowToast("请至少选择 1 张防御卡再开始战斗！", 120);
             if (audio_) audio_->PlaySfx("snd_button", 0.7f);
-        } else {
-            battleStartAnimTicks_ = 1;
-            if (audio_) audio_->PlaySfx("snd_button", 0.9f);
+            return;
         }
+        if (!isCustomLabBattle_) {
+            if (activeBattleNode_.id == "aloe_dune_night" &&
+                std::find(selectedDeckIds_.begin(), selectedDeckIds_.end(), "parsnip_salad") == selectedDeckIds_.end()) {
+                StopReadyPoolScrollMomentum();
+                readyGuideConfirmBody_ = "你没有携带防风草沙拉，\n确定要继续吗？";
+                readyGuideConfirmOpen_ = true;
+                if (audio_) audio_->PlaySfx("snd_button", 0.85f);
+                return;
+            }
+            if (activeBattleNode_.id == "hippophae_oasis" &&
+                std::find(selectedDeckIds_.begin(), selectedDeckIds_.end(), "ventilation_fan") == selectedDeckIds_.end()) {
+                StopReadyPoolScrollMomentum();
+                readyGuideConfirmBody_ = "你没有携带换气扇，\n确定要继续吗？";
+                readyGuideConfirmOpen_ = true;
+                if (audio_) audio_->PlaySfx("snd_button", 0.85f);
+                return;
+            }
+        }
+        battleStartAnimTicks_ = 1;
+        if (audio_) audio_->PlaySfx("snd_button", 0.9f);
         return;
     }
 
@@ -2324,26 +3152,28 @@ void FvmGameApp::TickReady(const InputState& input) {
             continue;
         }
         activePresetTab_ = p;
-        std::vector<std::string> loaded = progression_.LoadCustomDeckSlot(saveData_, p - 1);
-        if (loaded.empty()) {
-            std::vector<std::string> seed = selectedDeckIds_;
-            if (seed.empty()) {
-                selectedDeckIds_.clear();
-                BuildDefaultDeckForLevel(activeLevelCfg_, 1);
-                seed = selectedDeckIds_;
+        std::vector<std::string> rawLoaded = progression_.LoadCustomDeckSlot(saveData_, p - 1);
+        std::vector<std::string> loaded;
+        for (const auto& cid : rawLoaded) {
+            if (static_cast<int>(loaded.size()) >= maxDeckSlots) break;
+            if (std::find(availableCardPool_.begin(), availableCardPool_.end(), cid) != availableCardPool_.end() &&
+                std::find(loaded.begin(), loaded.end(), cid) == loaded.end()) {
+                loaded.push_back(cid);
             }
-            progression_.SaveCustomDeckSlot(saveData_, p - 1, seed, "卡组" + std::to_string(p));
-            loaded = seed;
         }
+        // Respect empty custom preset slots: NEVER inject BuildDefaultDeckForLevel or overwrite slot!
         selectedDeckIds_ = loaded;
         deckFirstVisibleSlot_ = 0;
         flyingCards_.clear();
         if (!selectedDeckIds_.empty()) {
             inspectedCardId_ = selectedDeckIds_.front();
         }
-        PersistSave();
         if (audio_) audio_->PlaySfx("snd_button", 0.80f);
-        ShowToast("已加载自定义编队：" + std::to_string(p), 90);
+        if (loaded.empty()) {
+            ShowToast("预设卡组 " + std::to_string(p) + " 为空", 90);
+        } else {
+            ShowToast("已加载自定义编队：" + std::to_string(p), 90);
+        }
         return;
     }
 
@@ -2364,27 +3194,29 @@ void FvmGameApp::TickReady(const InputState& input) {
     if (SpriteBounds("spr_deck_clear_btn", 1762.0f, 225.0f, 0.85f, 0.85f)
             .Contains(input.mouseX, input.mouseY)) {
         if (!selectedDeckIds_.empty()) {
-            for (int vis = 0; vis < kReadyVisibleDeckCols; ++vis) {
-                const int slotIdx = deckFirstVisibleSlot_ + vis;
-                if (slotIdx >= static_cast<int>(selectedDeckIds_.size()) || slotIdx > 20) break;
-                const std::string& cid = selectedDeckIds_[static_cast<size_t>(slotIdx)];
-                auto pit = std::find(availableCardPool_.begin(), availableCardPool_.end(), cid);
-                if (pit == availableCardPool_.end()) continue;
-                const int idx = static_cast<int>(pit - availableCardPool_.begin());
-                int star = 3, shape = 0, maxShape = 0;
-                QuerySavedCardStarShape(cid, star, shape, maxShape);
-                FlyingCardAnim fc{};
-                fc.cardId = cid;
-                fc.star = star;
-                fc.shape = shape;
-                fc.startX = kReadyDeckStartX + static_cast<float>(vis) * kReadyDeckStepX;
-                fc.startY = kReadyDeckY;
-                fc.targetX = kReadyPoolStartX + static_cast<float>(idx % kReadyPoolCols) * kReadyPoolStepX;
-                fc.targetY = std::clamp(
-                    kReadyPoolStartY + static_cast<float>(idx / kReadyPoolCols) * kReadyPoolStepY - readyPoolScrollY_,
-                    kReadyPoolClipTop + 30.0f, kReadyPoolClipBottom - 30.0f);
-                fc.toDeck = false;
-                flyingCards_.push_back(fc);
+            if (enableFlyingCards) {
+                for (int vis = 0; vis < kReadyVisibleDeckCols; ++vis) {
+                    const int slotIdx = deckFirstVisibleSlot_ + vis;
+                    if (slotIdx >= static_cast<int>(selectedDeckIds_.size()) || slotIdx > 20) break;
+                    const std::string& cid = selectedDeckIds_[static_cast<size_t>(slotIdx)];
+                    auto pit = std::find(availableCardPool_.begin(), availableCardPool_.end(), cid);
+                    if (pit == availableCardPool_.end()) continue;
+                    const int idx = static_cast<int>(pit - availableCardPool_.begin());
+                    int star = 0, shape = 0, maxShape = 0;
+                    QuerySavedCardStarShape(cid, star, shape, maxShape);
+                    FlyingCardAnim fc{};
+                    fc.cardId = cid;
+                    fc.star = star;
+                    fc.shape = shape;
+                    fc.startX = kReadyDeckStartX + static_cast<float>(vis) * kReadyDeckStepX;
+                    fc.startY = kReadyDeckY;
+                    fc.targetX = kReadyPoolStartX + static_cast<float>(idx % kReadyPoolCols) * kReadyPoolStepX;
+                    fc.targetY = std::clamp(
+                        kReadyPoolStartY + static_cast<float>(idx / kReadyPoolCols) * kReadyPoolStepY - readyPoolScrollY_,
+                        kReadyPoolClipTop + 30.0f, kReadyPoolClipBottom - 30.0f);
+                    fc.toDeck = false;
+                    flyingCards_.push_back(fc);
+                }
             }
             selectedDeckIds_.clear();
             deckFirstVisibleSlot_ = 0;
@@ -2403,9 +3235,9 @@ void FvmGameApp::TickReady(const InputState& input) {
             inspectedCardId_ = cid;
             selectedDeckIds_.erase(selectedDeckIds_.begin() + slotIdx);
             auto pit = std::find(availableCardPool_.begin(), availableCardPool_.end(), cid);
-            if (pit != availableCardPool_.end()) {
+            if (enableFlyingCards && pit != availableCardPool_.end()) {
                 const int idx = static_cast<int>(pit - availableCardPool_.begin());
-                int star = 3, shape = 0, maxShape = 0;
+                int star = 0, shape = 0, maxShape = 0;
                 QuerySavedCardStarShape(cid, star, shape, maxShape);
                 FlyingCardAnim fc{};
                 fc.cardId = cid;
@@ -2444,24 +3276,26 @@ void FvmGameApp::TickReady(const InputState& input) {
             if (!Rect{px - 40.0f, py - 46.0f, 80.0f, 92.0f}.Contains(input.mouseX, input.mouseY)) continue;
             const std::string& cid = availableCardPool_[i];
             inspectedCardId_ = cid;
-            int star = 3, shape = 0, maxShape = 0;
+            int star = 0, shape = 0, maxShape = 0;
             QuerySavedCardStarShape(cid, star, shape, maxShape);
 
             auto it = std::find(selectedDeckIds_.begin(), selectedDeckIds_.end(), cid);
             if (it != selectedDeckIds_.end()) {
                 const int slotIdx = static_cast<int>(it - selectedDeckIds_.begin());
                 selectedDeckIds_.erase(it);
-                const int vis = std::clamp(slotIdx - deckFirstVisibleSlot_, 0, kReadyVisibleDeckCols - 1);
-                FlyingCardAnim fc{};
-                fc.cardId = cid;
-                fc.star = star;
-                fc.shape = shape;
-                fc.startX = kReadyDeckStartX + static_cast<float>(vis) * kReadyDeckStepX;
-                fc.startY = kReadyDeckY;
-                fc.targetX = px;
-                fc.targetY = py;
-                fc.toDeck = false;
-                flyingCards_.push_back(fc);
+                if (enableFlyingCards) {
+                    const int vis = std::clamp(slotIdx - deckFirstVisibleSlot_, 0, kReadyVisibleDeckCols - 1);
+                    FlyingCardAnim fc{};
+                    fc.cardId = cid;
+                    fc.star = star;
+                    fc.shape = shape;
+                    fc.startX = kReadyDeckStartX + static_cast<float>(vis) * kReadyDeckStepX;
+                    fc.startY = kReadyDeckY;
+                    fc.targetX = px;
+                    fc.targetY = py;
+                    fc.toDeck = false;
+                    flyingCards_.push_back(fc);
+                }
                 if (deckFirstVisibleSlot_ >= 10) {
                     bool restEmpty = true;
                     for (int k = 11; k < static_cast<int>(selectedDeckIds_.size()); ++k) {
@@ -2480,18 +3314,20 @@ void FvmGameApp::TickReady(const InputState& input) {
                 if (destSlot >= deckFirstVisibleSlot_ + kReadyVisibleDeckCols) {
                     deckFirstVisibleSlot_ = destSlot - kReadyVisibleDeckCols + 1;
                 }
-                const int vis = std::clamp(destSlot - deckFirstVisibleSlot_, 0, kReadyVisibleDeckCols - 1);
-                FlyingCardAnim fc{};
-                fc.cardId = cid;
-                fc.star = star;
-                fc.shape = shape;
-                fc.startX = px;
-                fc.startY = py;
-                fc.targetX = kReadyDeckStartX + static_cast<float>(vis) * kReadyDeckStepX;
-                fc.targetY = kReadyDeckY;
-                fc.toDeck = true;
-                fc.destSlot = destSlot;
-                flyingCards_.push_back(fc);
+                if (enableFlyingCards) {
+                    const int vis = std::clamp(destSlot - deckFirstVisibleSlot_, 0, kReadyVisibleDeckCols - 1);
+                    FlyingCardAnim fc{};
+                    fc.cardId = cid;
+                    fc.star = star;
+                    fc.shape = shape;
+                    fc.startX = px;
+                    fc.startY = py;
+                    fc.targetX = kReadyDeckStartX + static_cast<float>(vis) * kReadyDeckStepX;
+                    fc.targetY = kReadyDeckY;
+                    fc.toDeck = true;
+                    fc.destSlot = destSlot;
+                    flyingCards_.push_back(fc);
+                }
                 if (audio_) audio_->PlaySfx("snd_card_lift", 0.85f);
             } else {
                 ShowToast("出战卡槽已满（最多 " + std::to_string(maxDeckSlots) + " 张），点击上方已选卡片可卸下", 100);
@@ -2519,43 +3355,54 @@ bool FvmGameApp::TryExecutePlantOrShovel(int col, int row) {
                 break;
             }
         }
-        if (hasPlayerCard) {
-            ShowToast("主角出战后不可撤回或铲除！", 110);
-            if (audio_) audio_->PlaySfx("snd_button", 0.60f);
-            holdingShovel_ = false;
-            draggingAction_ = false;
-            return true;
-        }
-        std::string targetCardId;
-        int targetShape = 0;
-        int targetStar = 0;
+
+        const CardBase* targetCard = nullptr;
         if (const GridCell* cell = battle_.GetCell(col, row)) {
-            for (int layer = 3; layer >= 0; --layer) {
-                const EntityId cid = cell->cardLayers[layer];
+            for (CardLayer layer : kShovelLayerOrder) {
+                const EntityId cid = cell->cardLayers[static_cast<int>(layer)];
                 if (cid == kInvalidEntityId) continue;
-                CardBase* c = battle_.FindCard(cid);
-                if (c != nullptr && c->alive && c->canShovelRemove) {
-                    targetCardId = c->cardId;
-                    targetShape = c->shape;
-                    targetStar = c->star;
+                const CardBase* c = battle_.FindCard(cid);
+                if (c != nullptr && c->alive && c->canShovelRemove && c->cardId != "player") {
+                    targetCard = c;
                     break;
                 }
             }
         }
+        if (!targetCard) {
+            for (CardLayer layer : kShovelLayerOrder) {
+                for (const auto& up : battle_.GetCards()) {
+                    const CardBase* c = up.get();
+                    if (c != nullptr && c->alive && c->canShovelRemove && c->cardId != "player" &&
+                        c->layer == layer && c->gridCol == col && c->gridRow == row) {
+                        targetCard = c;
+                        break;
+                    }
+                }
+                if (targetCard) break;
+            }
+        }
+
         const std::string shovelSpr = progression_.GetShovelSpriteName(saveData_);
-        if (battle_.ShovelCell(col, row)) {
-            activeVfx_.push_back({shovelSpr, wp.x + 12.0f, wp.y - 24.0f, 1.35f, 0, 16});
-            activeVfx_.push_back({isWaterCell ? "spr_enter_water_effect" : "spr_place_effect",
-                                  wp.x, wp.y + (isWaterCell ? 18.0f : 12.0f), 1.8f, 0, 14});
-            if (audio_) audio_->PlaySfx(isWaterCell ? "snd_enter_water" : "snd_shovel", 0.85f);
-            if (!targetCardId.empty()) {
-                if (const CardDef* def = catalog_.FindCard(targetCardId)) {
+        if (targetCard != nullptr) {
+            const std::string targetCardId = targetCard->cardId;
+            const int targetShape = targetCard->shape;
+            const int targetStar = targetCard->star;
+            const float targetX = targetCard->x;
+            const float targetY = targetCard->y;
+            if (battle_.ShovelCell(col, row)) {
+                activeVfx_.push_back({shovelSpr, targetX + 10.0f, targetY - 55.0f, 1.8f, 0, 16});
+                activeVfx_.push_back({isWaterCell ? "spr_enter_water_effect" : "spr_place_effect",
+                                      wp.x, wp.y + (isWaterCell ? 20.0f : 12.0f), 1.8f, 0, 16});
+                if (audio_) audio_->PlaySfx(isWaterCell ? "snd_enter_water" : "snd_place2", 0.85f);
+                const CardDef* def = battle_.FindCardDef(targetCardId);
+                if (!def) def = catalog_.FindCard(targetCardId);
+                if (def) {
                     const int starIdx = std::clamp(targetStar, 0, kMaxCardStars - 1);
                     const int shapeIdx = std::clamp(targetShape, 0, ProgressionSystem::kMaxCardShapeIndex);
                     const int baseCost = def->GetShape(shapeIdx).cost[static_cast<size_t>(starIdx)];
                     const float ratio = progression_.GetShovelFlameRecoveryRatio(saveData_);
                     const int refund = static_cast<int>(
-                        std::floor(static_cast<double>(baseCost) * static_cast<double>(ratio)));
+                        std::lround(static_cast<double>(baseCost) * static_cast<double>(ratio)));
                     if (refund > 0) {
                         battle_.AddFlame(refund);
                         char buf[32];
@@ -2565,6 +3412,16 @@ bool FvmGameApp::TryExecutePlantOrShovel(int col, int row) {
                     }
                 }
             }
+        } else {
+            // Upstream obj_shovel_slot/Step_0.gml:136-149: empty cell (or non-removable card) still plays
+            // spr_shovel + dirt/water splash + snd_place2/snd_enter_water and puts down the shovel.
+            if (hasPlayerCard) {
+                ShowToast("主角出战后不可撤回或铲除！", 110);
+            }
+            activeVfx_.push_back({shovelSpr, wp.x + 10.0f, wp.y - 55.0f, 1.8f, 0, 16});
+            activeVfx_.push_back({isWaterCell ? "spr_enter_water_effect" : "spr_place_effect",
+                                  wp.x, wp.y + (isWaterCell ? 20.0f : 12.0f), 1.8f, 0, 16});
+            if (audio_) audio_->PlaySfx(isWaterCell ? "snd_enter_water" : "snd_place2", 0.85f);
         }
         holdingShovel_ = false;
         draggingAction_ = false;
@@ -2573,6 +3430,48 @@ bool FvmGameApp::TryExecutePlantOrShovel(int col, int row) {
 
     const auto& slots = battle_.GetSlots();
     if (heldSlotIdx_ >= 0 && heldSlotIdx_ < static_cast<int>(slots.size())) {
+        const auto& heldSlot = slots[static_cast<size_t>(heldSlotIdx_)];
+        // Upstream replace_placement option: if enabled and blocked only by a replaceable same-layer plant,
+        // remove ONLY that target CardLayer via SpriteAnimSystem::ReplaceCardAtLayer (never touches other layers!).
+        if (progression_.GetConfigFlag(saveData_, "cfg_replace_place", false) &&
+            !battle_.CanPlaceCard(heldSlot.cardId, col, row, heldSlot.shape)) {
+            std::string effCardId = heldSlot.cardId;
+            int effShape = heldSlot.shape;
+            if (effCardId == "magic_chicken") {
+                const std::string prevId = SpriteAnimSystem::GetBattlePrevPlacedCardId(battle_);
+                if (!prevId.empty()) {
+                    effCardId = prevId;
+                    int pStar = 0, pShape = 0, pMaxSh = 0;
+                    QuerySavedCardStarShape(prevId, pStar, pShape, pMaxSh);
+                    effShape = pShape;
+                }
+            }
+            const CardDef* newDef = battle_.FindCardDef(effCardId);
+            if (!newDef) newDef = catalog_.FindCard(effCardId);
+            const GridCell* cell = battle_.GetCell(col, row);
+            if (newDef && cell && newDef->layer != CardLayer::Floating) {
+                const CardShapeStats& newSt = newDef->GetShape(effShape);
+                if (newSt.featureType != "upgrade") {
+                    const EntityId occId = cell->cardLayers[static_cast<int>(newDef->layer)];
+                    const CardBase* occ = (occId != kInvalidEntityId) ? battle_.FindCard(occId) : nullptr;
+                    bool protectedKing = false;
+                    if (occ) {
+                        if ((newSt.featureType == "bun" || newSt.featureType == "king_bun") &&
+                            occ->shapeFeature == "king_bun") {
+                            protectedKing = true;
+                        }
+                        if ((newSt.featureType == "tbun" || newSt.featureType == "king_tbun") &&
+                            occ->shapeFeature == "king_tbun") {
+                            protectedKing = true;
+                        }
+                    }
+                    if (occ && occ->alive && occ->canShovelRemove && occ->cardId != "player" &&
+                        !protectedKing) {
+                        SpriteAnimSystem::ReplaceCardAtLayer(battle_, col, row, newDef->layer);
+                    }
+                }
+            }
+        }
         const EntityId placed = battle_.PlaceCardFromSlot(static_cast<size_t>(heldSlotIdx_), col, row);
         if (placed != kInvalidEntityId) {
             activeVfx_.push_back({isWaterCell ? "spr_enter_water_effect" : "spr_place_effect",
@@ -2580,10 +3479,114 @@ bool FvmGameApp::TryExecutePlantOrShovel(int col, int row) {
             if (audio_) audio_->PlaySfx(isWaterCell ? "snd_enter_water" : "snd_place1", 0.85f);
             heldSlotIdx_ = -1;
             draggingAction_ = false;
+            pointerStartedOnSlot_ = false;
             return true;
         }
     }
     return false;
+}
+
+std::string FvmGameApp::DescribeCardPlacementFailure(int col, int row) const {
+    const GridCell* cell = battle_.GetCell(col, row);
+    if (!cell) return "当前位置无法放置该卡片";
+    if (cell->terrain == TerrainType::Blocked) {
+        return "当前障碍格无法放置卡片";
+    }
+
+    const auto& slots = battle_.GetSlots();
+    if (heldSlotIdx_ < 0 || heldSlotIdx_ >= static_cast<int>(slots.size())) {
+        return "当前位置无法放置该卡片";
+    }
+
+    std::string cardId = slots[static_cast<size_t>(heldSlotIdx_)].cardId;
+    int shape = slots[static_cast<size_t>(heldSlotIdx_)].shape;
+    if (cardId == "magic_chicken") {
+        const std::string prevId = SpriteAnimSystem::GetBattlePrevPlacedCardId(battle_);
+        if (prevId.empty()) {
+            return "请先放置一张其他卡片后再使用幻幻鸡";
+        }
+        cardId = prevId;
+        int pStar = 0, pMaxSh = 0;
+        QuerySavedCardStarShape(prevId, pStar, shape, pMaxSh);
+    }
+
+    const CardDef* def = battle_.FindCardDef(cardId);
+    if (!def) def = catalog_.FindCard(cardId);
+    if (!def) return "当前位置无法放置该卡片";
+
+    const CardShapeStats& st = def->GetShape(shape);
+    const bool isWaterCell = (cell->terrain == TerrainType::Water);
+
+    // 1. Upgrade / targeted card missing its required base card on this cell
+    if (st.targetCard != "none") {
+        bool hasTargetBase = false;
+        for (int l = 0; l < 4; ++l) {
+            const EntityId cid = cell->cardLayers[l];
+            if (cid == kInvalidEntityId) continue;
+            for (const auto& up : battle_.GetCards()) {
+                const CardBase* c = up.get();
+                if (c != nullptr && c->id == cid && c->alive && c->hp > 0.0f &&
+                    c->cardId == st.targetCard) {
+                    hasTargetBase = true;
+                    break;
+                }
+            }
+            if (hasTargetBase) break;
+        }
+        if (!hasTargetBase) {
+            if (const CardDef* targetDef = catalog_.FindCard(st.targetCard)) {
+                const std::string& targetName = targetDef->GetShape(0).name;
+                if (!targetName.empty()) {
+                    return "需放置在对应的基础卡片【" + targetName + "】上";
+                }
+            }
+            return "需放置在对应的基础卡片上";
+        }
+    }
+
+    // 2. Water carrier / lilypad (wooden_plate, cotton_candy)
+    if (def->layer == CardLayer::Base) {
+        if (!isWaterCell) {
+            return "水路承载盘只能放置在水路";
+        }
+        if (cell->cardLayers[static_cast<int>(CardLayer::Base)] != kInvalidEntityId) {
+            return progression_.GetConfigFlag(saveData_, "cfg_replace_place", false)
+                ? "当前位置承载卡片不可被替换"
+                : "当前位置已有卡片（可在设置开启替换放置）";
+        }
+    }
+
+    // 3. Water-only vs Land / Water without carrier
+    const bool isWaterOnly = (st.featureType == "water" ||
+                              (st.featureType == "normal" && def->featureType == "water"));
+    const bool isAmphi = (st.featureType == "amphi");
+    const bool isDwarf = (st.featureType == "dwarf");
+
+    if (def->layer == CardLayer::Main && isWaterOnly && !isWaterCell) {
+        return "水生卡片只能放置在水路";
+    }
+    if (isWaterCell) {
+        if (def->layer == CardLayer::Main && isDwarf) {
+            return "该卡片无法放置在水路";
+        }
+        const bool needsCarrier =
+            (def->layer == CardLayer::Overlay) ||
+            (def->layer == CardLayer::Main && !isWaterOnly && !isAmphi);
+        if (needsCarrier && cell->cardLayers[static_cast<int>(CardLayer::Base)] == kInvalidEntityId) {
+            return "水路请先放置木盘子或棉花糖";
+        }
+    }
+
+    // 4. Same-layer occupancy on land or valid carrier
+    const int layerIdx = static_cast<int>(def->layer);
+    if (layerIdx >= 0 && layerIdx < 4 && cell->cardLayers[layerIdx] != kInvalidEntityId) {
+        if (!progression_.GetConfigFlag(saveData_, "cfg_replace_place", false)) {
+            return "当前位置已有卡片（可在设置开启替换放置）";
+        }
+        return "当前位置卡片不可被直接替换";
+    }
+
+    return "当前位置无法放置该卡片";
 }
 
 float FvmGameApp::BattleSlotX(int slotIndex) const {
@@ -2621,9 +3624,13 @@ void FvmGameApp::UpdateFlameAutoCollect(const InputState& input) {
     for (const auto& fl : battle_.GetFlames()) {
         if (fl.collected) continue;
         alive.insert(fl.id);
+        // Upstream obj_flame/Step_0.gml: auto-collect timer starts ONLY after landing!
+        if (!SpriteAnimSystem::IsFlameLanded(fl.id)) {
+            continue;
+        }
         auto it = flameAgeFrames_.find(fl.id);
         if (it == flameAgeFrames_.end()) {
-            flameAgeFrames_.emplace(fl.id, 0);
+            flameAgeFrames_.emplace(fl.id, 1);
         } else {
             ++it->second;
             if (autoCollectFlame_ && it->second >= 60) {
@@ -2647,6 +3654,8 @@ void FvmGameApp::UpdateFlameAutoCollect(const InputState& input) {
 }
 
 void FvmGameApp::ExitBattleToOrigin() {
+    battleBgmSilencedForPause_ = false;
+    SyncSettingsFromSave();
     if (isCustomLabBattle_) {
         EnterMenu();
         townPanels_.Open(TownPanelKind::Laboratory);
@@ -2655,6 +3664,68 @@ void FvmGameApp::ExitBattleToOrigin() {
     } else {
         EnterMap();
     }
+}
+
+void FvmGameApp::ReturnToReadyRoomFromDefeat() {
+    if (isCustomLabBattle_ || !levelLoaded_) {
+        ExitBattleToOrigin();
+        return;
+    }
+    battleBgmSilencedForPause_ = false;
+    SyncSettingsFromSave();
+    RebuildAvailableCardPool();
+
+    const int maxDeckSlots = std::clamp(progression_.GetMaxDeckSlots(saveData_), 1,
+                                        ProgressionSystem::kAbsoluteMaxDeckSlots);
+    std::vector<std::string> preservedDeck;
+    preservedDeck.reserve(selectedDeckIds_.size());
+    for (const auto& cid : selectedDeckIds_) {
+        if (static_cast<int>(preservedDeck.size()) >= maxDeckSlots) break;
+        if (std::find(availableCardPool_.begin(), availableCardPool_.end(), cid) != availableCardPool_.end() &&
+            std::find(preservedDeck.begin(), preservedDeck.end(), cid) == preservedDeck.end()) {
+            preservedDeck.push_back(cid);
+        }
+    }
+    if (!preservedDeck.empty()) {
+        selectedDeckIds_ = std::move(preservedDeck);
+    } else {
+        BuildDefaultDeckForLevel(activeLevelCfg_, 1);
+    }
+
+    flyingCards_.clear();
+    pauseMenuOpen_ = false;
+    pauseConfirmMode_ = 0;
+    awaitingInitialPlayerPlacement_ = false;
+    enemyPreviewModalOpen_ = false;
+    readyPreviewPage_ = 0;
+    readyQuitConfirmOpen_ = false;
+    readyGuideConfirmOpen_ = false;
+    towerConfirmOpen_ = false;
+    CloseWorldMapModal();
+    campPortModalOpen_ = false;
+    campPortClosing_ = false;
+    townPanels_.Close();
+    battleStartAnimTicks_ = 0;
+    deckFirstVisibleSlot_ = 0;
+    readyPoolScrollY_ = 0.0f;
+    prevReadyPoolScrollY_ = 0.0f;
+    readyPoolScrollTargetY_ = 0.0f;
+    readyPoolTouchDragging_ = false;
+    readyScrollbarDragging_ = false;
+    if (!selectedDeckIds_.empty()) {
+        inspectedCardId_ = selectedDeckIds_.front();
+    }
+    if (!inRoomTransCallback_) {
+        roomTransMode_ = 0;
+        roomTransElapsed_ = 0.0f;
+        roomTransAction_ = nullptr;
+    }
+    room_ = RoomId::Ready;
+    roomFadeTicks_ = (!inRoomTransCallback_ && GetUiAnimLevel() >= 1) ? 14 : 0;
+    PrefetchActiveLevelAssets();
+    RefreshTaskTipMode();
+    if (audio_) audio_->PlayBgm("mus_readyroom", 0.55f, true);
+    if (initialized_) PersistSave();
 }
 
 void FvmGameApp::HarvestFlamesWithVfx(bool collectAll, float nearX, float nearY, float radius) {
@@ -2681,7 +3752,7 @@ void FvmGameApp::HarvestFlamesWithVfx(bool collectAll, float nearX, float nearY,
             }
         }
         if (!stillUncollected) {
-            flyingFlames_.push_back({pf.x, pf.y, pf.val, 0, 20});
+            flyingFlames_.push_back({pf.x, pf.y, pf.val, 0, 30});
             char buf[24];
             std::snprintf(buf, sizeof(buf), "+%d", pf.val);
             floatingLabels_.push_back({buf, pf.x, pf.y - 18.0f, 0xFFFFEA75u, 0, 30});
@@ -2697,6 +3768,16 @@ void FvmGameApp::TickBattle(const InputState& input) {
     SnapshotBattleInterpolation();
     if (flameWarningTicks_ > 0) --flameWarningTicks_;
     if (flamePopTicks_ > 0) --flamePopTicks_;
+    if (!progression_.GetConfigFlag(saveData_, "cfg_screen_shake", true)) {
+        battleShakeTicks_ = 0;
+    } else if (!battle_.IsPaused() && battleShakeTicks_ > 0) {
+        --battleShakeTicks_;
+    }
+    if (!progression_.GetConfigFlag(saveData_, "cfg_screen_flash", true)) {
+        screenFlashTicks_ = 0;
+    } else if (!battle_.IsPaused() && screenFlashTicks_ > 0) {
+        --screenFlashTicks_;
+    }
 
     for (auto& ff : flyingFlames_) ++ff.age;
     flyingFlames_.erase(
@@ -2730,7 +3811,13 @@ void FvmGameApp::TickBattle(const InputState& input) {
                 if (audio_) audio_->PlaySfx("snd_button", 0.85f);
             } else {
                 if (audio_) audio_->PlaySfx("snd_button", 0.85f);
-                ExitBattleToOrigin();
+                // Upstream obj_battle_pause_manager/Step_2.gml:17-38:
+                // Defeat on non-laboratory levels returns to Ready Room; Victory returns to Map / Tower Cake.
+                if (!win && !isCustomLabBattle_) {
+                    StartRoomTransition([this]() { ReturnToReadyRoomFromDefeat(); });
+                } else {
+                    StartRoomTransition([this]() { ExitBattleToOrigin(); });
+                }
             }
             return;
         }
@@ -2751,17 +3838,19 @@ void FvmGameApp::TickBattle(const InputState& input) {
             if (okR.Contains(input.mouseX, input.mouseY)) {
                 const int mode = pauseConfirmMode_;
                 pauseConfirmMode_ = 0;
+                quitConfirmClickLockTicks_ = 12;
                 if (audio_) audio_->PlaySfx("snd_button", 0.85f);
                 if (mode == 1) {
                     pauseMenuOpen_ = false;
                     awaitingInitialPlayerPlacement_ = false;
-                    ExitBattleToOrigin();
+                    StartRoomTransition([this]() { ExitBattleToOrigin(); });
                 } else {
                     pauseMenuOpen_ = false;
-                    StartBattle(true);
+                    StartRoomTransition([this]() { StartBattle(true); });
                 }
             } else if (cancelR.Contains(input.mouseX, input.mouseY)) {
                 pauseConfirmMode_ = 0;
+                quitConfirmClickLockTicks_ = 12;
                 if (audio_) audio_->PlaySfx("snd_button", 0.75f);
             }
             return;
@@ -2802,7 +3891,7 @@ void FvmGameApp::TickBattle(const InputState& input) {
         return;
     }
 
-    const Rect speedTextR{0.0f, 18.0f, 300.0f, 36.0f};
+    const Rect speedTextR{16.0f, 16.0f, 296.0f, 38.0f};
     const Rect menuBtnR = SpriteBounds("spr_common_button", 1810.0f, 44.0f, 0.55f, 0.55f);
 
     // 3. Opening auto-pause placement of the protagonist.
@@ -2851,8 +3940,9 @@ void FvmGameApp::TickBattle(const InputState& input) {
         return;
     }
 
-    // 4. Keyboard shortcuts (PC / 2in1)
+    // 4. Keyboard shortcuts (PC / 2in1 — upstream default Shovel=Tab, Slots 1..21=1..0/Q..Y/A..G + custom keybinds)
     const auto& slots = battle_.GetSlots();
+    const int pressedSlotHotkey = MatchPressedSlotHotkey(input.lastKeyCode, static_cast<int>(slots.size()));
     if (input.lastKeyCode == kKeyEsc) {
         pauseMenuOpen_ = true;
         SetPaused(true);
@@ -2865,23 +3955,48 @@ void FvmGameApp::TickBattle(const InputState& input) {
         speedMultiplier_ = (speedMultiplier_ >= 2) ? 1 : 2;
         if (audio_) audio_->PlaySfx("snd_button", 0.75f);
         return;
-    } else if (input.lastKeyCode == kKeyQ) {
+    } else if (MatchesHotkeyCode(input.lastKeyCode, GetShovelHotkeyCode())) {
         holdingShovel_ = !holdingShovel_;
         heldSlotIdx_ = -1;
         draggingAction_ = false;
-    } else if ((input.lastKeyCode >= kKey1 && input.lastKeyCode <= kKey9) || input.lastKeyCode == kKey0) {
-        const int idx = (input.lastKeyCode == kKey0) ? 9 : (input.lastKeyCode - kKey1);
-        if (idx >= 0 && idx < static_cast<int>(slots.size())) {
-            const int cost = battle_.GetEffectiveSlotCost(static_cast<size_t>(idx));
-            if (heldSlotIdx_ == idx && !draggingAction_) {
-                heldSlotIdx_ = -1;
-            } else if (slots[static_cast<size_t>(idx)].cooldownRemaining <= 0 && battle_.GetFlame() >= cost) {
-                heldSlotIdx_ = idx;
-                holdingShovel_ = false;
-                draggingAction_ = false;
-            } else if (battle_.GetFlame() < cost) {
-                flameWarningTicks_ = 28;
+        pointerStartedOnSlot_ = false;
+        if (holdingShovel_ && audio_) {
+            audio_->PlaySfx("snd_shovel", 0.8f);
+        }
+        if (holdingShovel_ && progression_.GetConfigFlag(saveData_, "cfg_quick_place", false)) {
+            const GridCoord gc = battle_.WorldToGrid(input.mouseX, input.mouseY + 35.0f);
+            if (gc.valid) {
+                TryExecutePlantOrShovel(gc.col, gc.row);
             }
+            holdingShovel_ = false;
+        }
+    } else if (pressedSlotHotkey >= 0 && pressedSlotHotkey < static_cast<int>(slots.size())) {
+        const int idx = pressedSlotHotkey;
+        const auto& sl = slots[static_cast<size_t>(idx)];
+        const bool magicChickenBlocked =
+            (sl.cardId == "magic_chicken" && SpriteAnimSystem::GetBattlePrevPlacedCardId(battle_).empty());
+        const int cost = battle_.GetEffectiveSlotCost(static_cast<size_t>(idx));
+        if (heldSlotIdx_ == idx) {
+            heldSlotIdx_ = -1;
+            draggingAction_ = false;
+            pointerStartedOnSlot_ = false;
+        } else if (magicChickenBlocked) {
+            ShowToast("请先放置一张其他卡片后再使用幻幻鸡", 85);
+            if (audio_) audio_->PlaySfx("snd_button", 0.6f);
+        } else if (sl.cooldownRemaining <= 0 && battle_.GetFlame() >= cost) {
+            heldSlotIdx_ = idx;
+            holdingShovel_ = false;
+            draggingAction_ = false;
+            pointerStartedOnSlot_ = false;
+            if (progression_.GetConfigFlag(saveData_, "cfg_quick_place", false)) {
+                const GridCoord gc = battle_.WorldToGrid(input.mouseX, input.mouseY + 35.0f);
+                if (gc.valid) {
+                    TryExecutePlantOrShovel(gc.col, gc.row);
+                }
+                heldSlotIdx_ = -1;
+            }
+        } else if (battle_.GetFlame() < cost) {
+            flameWarningTicks_ = 28;
         }
     }
 
@@ -2912,6 +4027,7 @@ void FvmGameApp::TickBattle(const InputState& input) {
         pointerDownX_ = input.mouseX;
         pointerDownY_ = input.mouseY;
         pointerStartedOnSlot_ = false;
+        draggingAction_ = false;
 
         if (!playerPointerConsumed) {
             if (speedTextR.Contains(input.mouseX, input.mouseY)) {
@@ -2926,7 +4042,7 @@ void FvmGameApp::TickBattle(const InputState& input) {
                 return;
             }
             if (shovelR.Contains(input.mouseX, input.mouseY)) {
-                if (holdingShovel_ && !draggingAction_) {
+                if (holdingShovel_) {
                     holdingShovel_ = false;
                 } else {
                     holdingShovel_ = true;
@@ -2940,11 +4056,21 @@ void FvmGameApp::TickBattle(const InputState& input) {
             for (size_t i = 0; i < slots.size(); ++i) {
                 const float cx = BattleSlotX(static_cast<int>(i));
                 const float cy = BattleSlotY(static_cast<int>(i));
-                const Rect slotR{cx - 45.0f, cy - 59.0f, 90.0f, 118.0f};
+                const Rect slotR{cx - 45.0f, cy - 65.0f, 90.0f, 124.0f};
                 if (!slotR.Contains(input.mouseX, input.mouseY)) continue;
                 const int cost = battle_.GetEffectiveSlotCost(i);
-                if (heldSlotIdx_ == static_cast<int>(i) && !draggingAction_) {
+                const bool magicChickenBlocked =
+                    (slots[i].cardId == "magic_chicken" &&
+                     SpriteAnimSystem::GetBattlePrevPlacedCardId(battle_).empty());
+                // v3.2.0: clicking the already-selected card slot immediately deselects it.
+                if (heldSlotIdx_ == static_cast<int>(i)) {
                     heldSlotIdx_ = -1;
+                    pointerStartedOnSlot_ = false;
+                    draggingAction_ = false;
+                    if (audio_) audio_->PlaySfx("snd_button", 0.72f);
+                } else if (magicChickenBlocked) {
+                    ShowToast("请先放置一张其他卡片后再使用幻幻鸡", 85);
+                    if (audio_) audio_->PlaySfx("snd_button", 0.6f);
                 } else if (slots[i].cooldownRemaining > 0) {
                     ShowToast("卡片冷却中，请稍候！", 70);
                     if (audio_) audio_->PlaySfx("snd_button", 0.6f);
@@ -2965,7 +4091,7 @@ void FvmGameApp::TickBattle(const InputState& input) {
             if (gc.valid) {
                 if (holdingShovel_ || heldSlotIdx_ >= 0) {
                     if (!TryExecutePlantOrShovel(gc.col, gc.row) && heldSlotIdx_ >= 0) {
-                        ShowToast("当前位置无法放置该卡片（水路请先放木盘子）", 95);
+                        ShowToast(DescribeCardPlacementFailure(gc.col, gc.row), 95);
                     }
                     return;
                 }
@@ -2989,7 +4115,7 @@ void FvmGameApp::TickBattle(const InputState& input) {
         const GridCoord gc = battle_.WorldToGrid(input.mouseX, input.mouseY + 35.0f);
         if (gc.valid) {
             if (!TryExecutePlantOrShovel(gc.col, gc.row) && heldSlotIdx_ >= 0) {
-                ShowToast("当前位置无法放置该卡片（水路请先放木盘子）", 95);
+                ShowToast(DescribeCardPlacementFailure(gc.col, gc.row), 95);
                 heldSlotIdx_ = -1;
             }
         } else {
@@ -3005,13 +4131,111 @@ void FvmGameApp::TickBattle(const InputState& input) {
 
     // 6. Step deterministic 60Hz battle simulation + MapHazardSystem (1x / 2x speed)
     if (!battle_.IsPaused()) {
+        // Sync equipped card attire sprites onto live cards so SpriteAnimSystem uses attire frame counts.
+        for (const auto& up : battle_.GetCards()) {
+            CardBase* c = up.get();
+            if (!c || !c->alive || c->cardId == "melon_shield" || c->cardId == "soda_bubble") {
+                continue;
+            }
+            if (const OwnedCardSave* oc = progression_.FindOwnedCard(saveData_, c->cardId)) {
+                if (oc->attireId > 0) {
+                    const std::string attireSpr =
+                        progression_.GetCardEquippedAttireSprite(saveData_, c->cardId, c->shape);
+                    if (!attireSpr.empty() && (!sprites_ || sprites_->FindSprite(attireSpr) != nullptr)) {
+                        c->spriteName = attireSpr;
+                    }
+                }
+            }
+        }
         const InputState emptyInput{};
         for (int s = 0; s < speedMultiplier_; ++s) {
             battle_.Step();
             mapHazards_.Step(battle_);
             playerSys_.Step(battle_, s == 0 ? input : emptyInput);
+
+            if (battleGuideTipDelayTicks_ > 0) {
+                --battleGuideTipDelayTicks_;
+                if (battleGuideTipDelayTicks_ <= 0 && !pendingBattleGuideTip_.empty()) {
+                    ShowToast(pendingBattleGuideTip_, 600);
+                    pendingBattleGuideTip_.clear();
+                }
+            }
+            const int curWaveNow = battle_.GetCurrentWave();
+            if (curWaveNow != lastProgressWave_) {
+                lastProgressWave_ = curWaveNow;
+                waveProgressTicks_ = 0;
+            } else if (curWaveNow > 0) {
+                ++waveProgressTicks_;
+            }
+
+            WaveBannerEvent bannerEv{};
+            if (SpriteAnimSystem::DrainWaveBannerEvent(battle_, bannerEv) && bannerEv.triggered) {
+                hugeWaveBannerActive_ = true;
+                hugeWaveBannerElite_ = bannerEv.isEliteWave;
+                hugeWaveBannerTimer_ = 0;
+                hugeWaveBannerScale_ = 0.2f;
+                hugeWaveBannerAlpha_ = 0.0f;
+            }
+            if (hugeWaveBannerActive_) {
+                if (hugeWaveBannerTimer_ < 20) {
+                    hugeWaveBannerScale_ += 0.05f;
+                    hugeWaveBannerAlpha_ = std::min(1.0f, hugeWaveBannerAlpha_ + 0.05f);
+                } else if (hugeWaveBannerTimer_ < 30) {
+                    hugeWaveBannerScale_ -= 0.02f;
+                } else if (hugeWaveBannerTimer_ > 90) {
+                    hugeWaveBannerAlpha_ -= 0.10f;
+                }
+                ++hugeWaveBannerTimer_;
+                if (hugeWaveBannerTimer_ > 90 && hugeWaveBannerAlpha_ <= 0.001f) {
+                    hugeWaveBannerActive_ = false;
+                }
+            }
+
+            SpriteAnimSystem::DrainNewArmorDrops(armorDrops_);
+            if (armorDrops_.size() > 64) {
+                armorDrops_.erase(armorDrops_.begin(),
+                                  armorDrops_.begin() + static_cast<long>(armorDrops_.size() - 64));
+            }
+            for (auto& ad : armorDrops_) {
+                if (!ad.landed) {
+                    ad.angleDeg += ad.angularVelDeg;
+                    ad.x += ad.vx;
+                    ad.y += ad.vy;
+                    ad.vy += ad.gravity;
+                    if (ad.inWater && ad.y >= ad.groundY - 25.0f) {
+                        ad.alpha -= ad.isShield ? 0.08f : 0.04f;
+                    } else if (!ad.inWater && ad.y >= ad.groundY) {
+                        ad.y = ad.groundY;
+                        ad.landed = true;
+                    }
+                } else {
+                    ad.alpha -= 0.10f;
+                }
+            }
+            armorDrops_.erase(
+                std::remove_if(armorDrops_.begin(), armorDrops_.end(),
+                               [](const ArmorDropVisual& ad) { return ad.alpha <= 0.01f; }),
+                armorDrops_.end());
+
             if (battle_.GetOutcome() != BattleOutcome::InProgress) break;
         }
+        SpriteAnimSystem::DrainNewDyingEnemies(dyingEnemies_);
+        if (dyingEnemies_.size() > 48) {
+            dyingEnemies_.erase(dyingEnemies_.begin(),
+                                dyingEnemies_.begin() + static_cast<long>(dyingEnemies_.size() - 48));
+        }
+        for (auto& d : dyingEnemies_) {
+            d.ageTicks += speedMultiplier_;
+            const int deathDuration = std::max(1, d.frameCount * std::max(1, d.flashSpeed));
+            if (d.ageTicks >= deathDuration) {
+                const float fadeTicks = static_cast<float>(d.ageTicks - deathDuration);
+                d.alpha = std::max(0.0f, 1.0f - fadeTicks / 14.0f);
+            }
+        }
+        dyingEnemies_.erase(
+            std::remove_if(dyingEnemies_.begin(), dyingEnemies_.end(),
+                           [](const DyingEnemyVisual& d) { return d.alpha <= 0.01f; }),
+            dyingEnemies_.end());
     }
     if (!wasPlayerDeployed_ && playerSys_.IsDeployed()) {
         ShowToast("★ 主角已上阵！", 70);
@@ -3028,17 +4252,44 @@ void FvmGameApp::TickBattle(const InputState& input) {
         }
     }
 
-    // 7. Drain battle SFX & VFX events
+    // 7. Drain battle SFX & VFX events (+ trigger camera shake & screen flash when enabled)
     std::vector<SfxEvent> sfxBatch;
     std::vector<VfxEvent> vfxBatch;
     BattleEventBus::Instance().Drain(sfxBatch, vfxBatch);
-    if (audio_) {
-        for (const auto& s : sfxBatch) {
+    const bool allowShake = progression_.GetConfigFlag(saveData_, "cfg_screen_shake", true);
+    const bool allowFlash = progression_.GetConfigFlag(saveData_, "cfg_screen_flash", true);
+    for (const auto& s : sfxBatch) {
+        if (audio_) {
             audio_->PlaySfx(s.soundName, s.volume, 40);
+        }
+        if (allowShake &&
+            (s.soundName == "snd_coke_bomb_explode" || s.soundName == "snd_bottle_explode" ||
+             s.soundName == "snd_kettle_bomb_explode" || s.soundName == "snd_mouse_clip_explode")) {
+            battleShakeTicks_ = std::max(battleShakeTicks_, 12);
         }
     }
     for (const auto& v : vfxBatch) {
         activeVfx_.push_back({v.spriteName, v.x, v.y, v.scale, 0, v.durationFrames});
+        if (allowShake &&
+            (v.spriteName.find("bomb_explode") != std::string::npos ||
+             v.spriteName.find("chili_powder_explode") != std::string::npos ||
+             v.spriteName.find("_explosion") != std::string::npos ||
+             v.spriteName.find("bomb_gem_effect") != std::string::npos)) {
+            if (v.spriteName.find("ice_bucket_bomb_explode") == std::string::npos) {
+                battleShakeTicks_ = std::max(battleShakeTicks_, 12);
+            }
+        }
+        if (allowFlash) {
+            if (v.spriteName.find("ice_bucket_bomb_explode") != std::string::npos) {
+                screenFlashTicks_ = 20;
+                screenFlashMaxTicks_ = 20;
+                screenFlashRgb_ = 0x80C8FF00u; // merge_color(c_blue, c_white, 0.5)
+            } else if (v.spriteName.find("kettle_bomb_explode") != std::string::npos) {
+                screenFlashTicks_ = 20;
+                screenFlashMaxTicks_ = 20;
+                screenFlashRgb_ = 0x9B30FF00u; // c_purple
+            }
+        }
     }
     for (auto& v : activeVfx_) ++v.age;
     activeVfx_.erase(
@@ -3048,15 +4299,36 @@ void FvmGameApp::TickBattle(const InputState& input) {
 
     UpdateFlameAutoCollect(input);
     UpdateBattleMusic();
+    SyncBattleBgmPauseState();
     HandleBattleSettlementIfNeeded();
 }
 
 void FvmGameApp::UpdateBattleMusic() {
     if (!audio_) return;
     const int wave = battle_.GetCurrentWave();
+    const bool allowEliteAndBoss = isCustomLabBattle_ || saveData_.eliteUnlocked;
+    bool hasLivingBoss = false;
+    for (const auto& up : battle_.GetEnemies()) {
+        const EnemyBase* e = up.get();
+        if (e != nullptr && e->alive && e->isBoss) {
+            hasLivingBoss = true;
+            break;
+        }
+    }
+    const bool waveIsBoss =
+        (wave >= 1 && wave <= static_cast<int>(activeLevelCfg_.waves.size()) &&
+         activeLevelCfg_.waves[static_cast<size_t>(wave - 1)].isBoss);
+
+    const BattleWaveProgressInfo wpMusic = SpriteAnimSystem::QueryBattleWaveProgress(battle_);
     int phase = 1;
-    if (wave >= activeLevelCfg_.bossWave && !activeBattleNode_.bossMusic.empty()) phase = 3;
-    else if (wave >= activeLevelCfg_.eliteWave && !activeBattleNode_.eliteMusic.empty()) phase = 2;
+    if (allowEliteAndBoss && (hasLivingBoss || waveIsBoss || wpMusic.inBossStage) &&
+        !activeBattleNode_.bossMusic.empty()) {
+        phase = 3;
+    } else if (allowEliteAndBoss && activeLevelCfg_.eliteWave > 0 &&
+               (wpMusic.inEliteStage || wave > activeLevelCfg_.eliteWave) &&
+               !activeBattleNode_.eliteMusic.empty()) {
+        phase = 2;
+    }
 
     if (phase != lastMusicPhase_) {
         lastMusicPhase_ = phase;
@@ -3065,6 +4337,9 @@ void FvmGameApp::UpdateBattleMusic() {
                                          : activeBattleNode_.preMusic;
         if (track.empty()) track = "mus_delicious_island_daytime_pre";
         audio_->PlayBgm(track, 0.55f, true);
+        if (battleBgmSilencedForPause_) {
+            audio_->SetBgmVolume(0.0f);
+        }
     }
 }
 
@@ -3078,6 +4353,15 @@ void FvmGameApp::HandleBattleSettlementIfNeeded() {
     heldSlotIdx_ = -1;
     holdingShovel_ = false;
     draggingAction_ = false;
+    pendingBattleGuideTip_.clear();
+    battleGuideTipDelayTicks_ = 0;
+    if (battleBgmSilencedForPause_) {
+        battleBgmSilencedForPause_ = false;
+        if (audio_) {
+            const float bgm = std::clamp(progression_.GetConfigFloat(saveData_, "cfg_bgm_vol", 0.85f), 0.0f, 1.0f);
+            audio_->SetBgmVolume(bgm);
+        }
+    }
 
     if (battle_.GetOutcome() == BattleOutcome::Victory) {
         if (audio_) {
@@ -3089,6 +4373,7 @@ void FvmGameApp::HandleBattleSettlementIfNeeded() {
             ? "laboratory"
             : (returnToTowerCake_ ? "tower_cake" : currentMapId_);
         const bool firstClear = (saveData_.clearedLevels.count(lid) == 0);
+        const int slotsBefore = progression_.GetMaxDeckSlots(saveData_);
         lastVictoryFirstClear_ = firstClear;
         const int clearSec = static_cast<int>(battle_.GetBattleTick() / 60u);
 
@@ -3099,10 +4384,16 @@ void FvmGameApp::HandleBattleSettlementIfNeeded() {
             clearSec,
             playerSys_.HasUsedWeaponsOrGems());
         lastVictorySummary_ = progression_.ApplyLevelVictoryRewards(saveData_, mapKey, lid, firstClear);
-        if (hardMode_) {
-            saveData_.clearedLevels[lid + "_hard"] += 1;
-            saveData_.gold += 200;
-            lastVictorySummary_.goldGranted += 200;
+        if (firstClear && lid == "tower_cake_35_3") {
+            auto crownIt = saveData_.pcMeta.find("pc_player_crown_version");
+            if (crownIt == saveData_.pcMeta.end() || crownIt->second.empty() ||
+                crownIt->second == "0.0.0" || crownIt->second == "none") {
+                saveData_.pcMeta["pc_player_crown_version"] = "3.2.0";
+            }
+        }
+        if (firstClear && slotsBefore < ProgressionSystem::kAbsoluteMaxDeckSlots &&
+            (IsCardSlotUnlockLevelId(lid) || progression_.GetMaxDeckSlots(saveData_) > slotsBefore)) {
+            ShowToast("你解锁了一个新的卡槽", 240);
         }
         RebuildAvailableCardPool();
         PersistSave();
@@ -3322,7 +4613,7 @@ void FvmGameApp::DrawTownBottomDock(float anchorX, float anchorY, float depth, b
     }
     if (cachedTaskTipMode_ != 0 && sprites_ && !townPanels_.IsOpen() &&
         !worldMapModalOpen_ && !campPortModalOpen_ && !islandNoticeOpen_ &&
-        room_ != RoomId::Ready) {
+        !enemyPreviewModalOpen_ && !readyQuitConfirmOpen_ && !readyGuideConfirmOpen_) {
         const Rect taskR = SpriteBounds("spr_task_btn", anchorX - 370.0f, anchorY - 5.0f, 0.90f, 0.90f);
         const float tipX = taskR.CenterX();
         const float tipY = taskR.y - 4.0f;
@@ -3351,14 +4642,21 @@ void FvmGameApp::DrawCardWidget(
     bool affordable,
     int cooldownRemaining,
     int maxCooldown,
-    int hotkeyNumber,
-    int overrideCost
+    const std::string& hotkeyLabel,
+    int overrideCost,
+    const std::string& iconOverrideCardId,
+    int iconOverrideShape
 ) {
     if (!renderer_) return;
     const CardDef* def = inBattle ? battle_.FindCardDef(cardId) : nullptr;
     if (!def) def = catalog_.FindCard(cardId);
     const int baseCost = def ? def->GetShape(shape).cost[static_cast<size_t>(std::clamp(star, 0, 16))] : 0;
     const int cost = (overrideCost >= 0) ? overrideCost : baseCost;
+
+    const float uiAlpha = (!inBattle && townPanels_.IsOpen())
+        ? std::clamp(townPanels_.GetCurrentRenderAlpha(), 0.0f, 1.0f)
+        : 1.0f;
+    if (uiAlpha <= 0.004f) return;
 
     const float hoverMul = (hovered && !dimmed && !selected) ? 1.045f : 1.0f;
     const float effScale = slotScale * hoverMul;
@@ -3368,11 +4666,13 @@ void FvmGameApp::DrawCardWidget(
     const float cardH = 358.0f * effScale;
 
     if (selected) {
+        const uint32_t selA = static_cast<uint32_t>(std::lround(240.0f * uiAlpha)) & 0xFFu;
         DrawRoundedPanel({cx - cardW * 0.5f - 4.0f, drawCy - cardH * 0.5f - 4.0f, cardW + 8.0f, cardH + 8.0f},
-                         0xFFD952F0u, 11.0f * r, depth + 1.0f);
+                         0xFFD95200u | selA, 11.0f * r, depth + 1.0f);
     }
 
-    const ColorRGBA baseTint = dimmed ? ColorRGBA{0.54f, 0.54f, 0.58f, 1.0f} : ColorRGBA::White();
+    ColorRGBA baseTint = dimmed ? ColorRGBA{0.54f, 0.54f, 0.58f, 1.0f} : ColorRGBA::White();
+    baseTint.a *= uiAlpha;
     const std::string slotSpr = CardSlotFrameSprite(cardId);
 
     // 1. Authentic Card Frame (blue / shop-purple / magic_chicken-black)
@@ -3382,11 +4682,14 @@ void FvmGameApp::DrawCardWidget(
         DrawRoundedPanel({cx - cardW * 0.5f, drawCy - cardH * 0.5f, cardW, cardH}, 0x7FC8E8FFu, 8.0f, depth);
     }
 
-    // 2. Optically Centered & Auto-Fitted Food Icon
-    const std::string foodSpr = CardSpriteName(cardId, shape);
+    // 2. Optically Centered & Auto-Fitted Food Icon (static subimage 0 per upstream obj_card_slot;
+    // supports magic_chicken dynamic prev_place_id icon override inside spr_slot_black!)
+    const std::string& artCardId = iconOverrideCardId.empty() ? cardId : iconOverrideCardId;
+    const int artShape = (iconOverrideShape >= 0) ? iconOverrideShape : shape;
+    const std::string foodSpr = CardSpriteName(artCardId, artShape);
     if (sprites_) {
         const SpriteMeta* sm = sprites_->FindSprite(foodSpr);
-        const int animFrame = (hovered || selected) ? static_cast<int>((appTick_ / 5u) % 24u) : 0;
+        const int animFrame = 0;
         if (sm && !sm->frames.empty()) {
             const SpriteFrameMeta& fm = sm->frames[0];
             float iconScale = 0.88f * r;
@@ -3428,10 +4731,16 @@ void FvmGameApp::DrawCardWidget(
         char costBuf[16];
         std::snprintf(costBuf, sizeof(costBuf), "%d", cost);
         const bool okCost = (!inBattle || affordable);
-        const uint32_t priceColor = dimmed ? 0xFF332820u : (okCost ? 0xFF1F1208u : 0xFFD11919u);
+        uint32_t priceColor = dimmed ? 0xFF332820u : (okCost ? 0xFF1F1208u : 0xFFD11919u);
+        TextStyleSpec costStyle = TextStyleSpec::CardCost(okCost);
+        if (uiAlpha < 0.99f) {
+            priceColor = ScaleArgbAlpha8Step(priceColor, uiAlpha);
+            if (costStyle.outlineArgb != 0u) costStyle.outlineArgb = ScaleArgbAlpha8Step(costStyle.outlineArgb, uiAlpha);
+            if (costStyle.shadowArgb != 0u) costStyle.shadowArgb = ScaleArgbAlpha8Step(costStyle.shadowArgb, uiAlpha);
+        }
         text_->DrawTextStyled(costBuf, cx + 6.0f * r, drawCy + 43.5f * r,
                               std::max(14.0, 20.5 * static_cast<double>(r)),
-                              priceColor, 68.0 * r, TextStyleSpec::CardCost(okCost),
+                              priceColor, 68.0 * r, costStyle,
                               depth - 3.0f, true, true);
     }
 
@@ -3482,13 +4791,12 @@ void FvmGameApp::DrawCardWidget(
             renderer_->Submit(veil);
         }
 
-        if (hotkeyNumber >= 0 && sprites_ && text_) {
+        if (!hotkeyLabel.empty() && sprites_ && text_) {
             sprites_->DrawSprite("spr_hotkey_prompt", 0, cx + 32.0f * r, drawCy - 46.0f * r,
                                  0.92f * r, 0.92f * r, 0.0f, ColorRGBA::White(), depth - 5.0f);
-            char hk[8];
-            std::snprintf(hk, sizeof(hk), "%d", hotkeyNumber);
-            text_->DrawTextStyled(hk, cx + 32.0f * r, drawCy - 46.0f * r, 14.0 * r,
-                                  0xFF221408u, 28.0, TextStyleSpec::InkOnLight(true),
+            const double hkFont = (hotkeyLabel.size() > 1 ? 10.5 : 14.0) * static_cast<double>(r);
+            text_->DrawTextStyled(hotkeyLabel, cx + 32.0f * r, drawCy - 46.0f * r, hkFont,
+                                  0xFF221408u, 32.0 * r, TextStyleSpec::InkOnLight(true),
                                   depth - 6.0f, true, true);
         }
     }
@@ -3581,7 +4889,16 @@ void FvmGameApp::Render() {
                                TextStyleSpec::Body(true), 0.5f, 0.5f, -901.0f);
     }
 
-    if (roomFadeTicks_ > 0) {
+    // GuiStack room_transition_draw: black fade-out (0.22s p^2) -> switch -> fade-in (0.30s (1-p)^3)
+    const float transAlpha = GetRoomTransitionAlpha();
+    if (transAlpha > 0.002f) {
+        SpriteDrawCmd fade{};
+        fade.x = 0.0f; fade.y = 0.0f;
+        fade.w = kLogicalWidth; fade.h = kLogicalHeight;
+        fade.color = {0.0f, 0.0f, 0.0f, transAlpha};
+        fade.depth = -950.0f;
+        renderer_->Submit(fade);
+    } else if (GetUiAnimLevel() >= 1 && roomFadeTicks_ > 0) {
         const float a = static_cast<float>(roomFadeTicks_) / 14.0f;
         SpriteDrawCmd fade{};
         fade.x = 0.0f; fade.y = 0.0f;
@@ -3728,15 +5045,15 @@ void FvmGameApp::RenderMap() {
         const bool hov = allowHov && ((dx * dx + dy * dy) <= (72.0f * 72.0f));
         if (hov) hoveredNode = static_cast<int>(i);
 
-        const bool isSpecialFacility = (n.id == "tower_cake" || n.id == "camp_shop" || n.id == "camp_port");
-        const bool unlocked = isSpecialFacility || sandboxAll ||
-                              saveData_.playerLevel >= n.playerLevelRequire ||
-                              progression_.IsLevelNodeUnlocked(saveData_, currentMapId_, n.id, catalog_);
+        const bool isCampFacility = (n.id == "camp_shop" || n.id == "camp_port");
+        const bool isSpecialFacility = (n.id == "tower_cake" || isCampFacility);
+        const bool unlocked = (n.id == "tower_cake")
+            ? IsChapterAccessible("tower_cake")
+            : (isCampFacility || sandboxAll ||
+               progression_.IsLevelNodeUnlocked(saveData_, currentMapId_, n.id, catalog_));
 
         const bool selected = (static_cast<int>(i) == selectedNodeIdx_);
-        const bool cleared = !isSpecialFacility &&
-            (saveData_.clearedLevels.count(hardMode_ ? (n.id + "_hard") : n.id) > 0 ||
-             (!hardMode_ && saveData_.clearedLevels.count(n.id) > 0));
+        const bool cleared = !isSpecialFacility && (saveData_.clearedLevels.count(n.id) > 0);
         const float bob = selected ? (std::sin(static_cast<float>(appTick_) * 0.10f) * 3.5f) : 0.0f;
         const float sc = hov ? 0.305f : (selected ? 0.292f : 0.28f);
         const ColorRGBA tint = unlocked ? ColorRGBA::White() : ColorRGBA{0.52f, 0.52f, 0.56f, 1.0f};
@@ -3762,6 +5079,23 @@ void FvmGameApp::RenderMap() {
                                      hardMode_ ? ColorRGBA{1.0f, 0.72f, 0.65f, 1.0f} : ColorRGBA::White(), -23.0f);
             }
         }
+    }
+
+    if (currentMapId_ == "delicious_island" && saveData_.playerLevel == 6 &&
+        saveData_.eliteUnlocked && text_) {
+        const auto mIt = saveData_.settings.find("pc_mario_mouse_killed");
+        const auto aIt = saveData_.settings.find("pc_arno_killed");
+        const int marioDone = (mIt != saveData_.settings.end() && mIt->second) ? 1 : 0;
+        const int arnoDone = (aIt != saveData_.settings.end() && aIt->second) ? 1 : 0;
+        char templeTip[256];
+        std::snprintf(templeTip, sizeof(templeTip),
+                      "神殿解锁条件\n"
+                      "在曲奇岛、色拉岛陆或色拉岛水中任选一关通关（%d/1）\n"
+                      "在慕斯岛、香槟岛陆或香槟岛水中任选一关通关（%d/1）",
+                      marioDone, arnoDone);
+        DrawRoundedPanel({518.0f, 558.0f, 520.0f, 92.0f}, 0x00000088u, 8.0f, -24.0f);
+        text_->DrawTextStyled(templeTip, 528.0f, 566.0f, 18.0, 0xFFFFFFFFu, 500.0,
+                              TextStyleSpec::Body(false), -25.0f);
     }
 
     if (currentMapId_ == "thunder_snowy" && text_) {
@@ -3882,8 +5216,7 @@ void FvmGameApp::RenderTowerCake() {
         const float by = 978.0f - static_cast<float>(i) * 56.0f;
         const bool sel = (idx == towerSelectedIdx_);
         const bool hov = Rect{148.0f, by - 27.0f, 360.0f, 54.0f}.Contains(lastInput_.mouseX, lastInput_.mouseY);
-        const bool cleared = (saveData_.clearedLevels.count(hardMode_ ? (node.id + "_hard") : node.id) > 0 ||
-                              (!hardMode_ && saveData_.clearedLevels.count(node.id) > 0));
+        const bool cleared = (saveData_.clearedLevels.count(node.id) > 0);
 
         if (sprites_) {
             sprites_->DrawSprite("spr_tower_cake_level_btn", (sel || hov) ? 1 : 0, bx, by,
@@ -3951,14 +5284,15 @@ void FvmGameApp::RenderTowerCake() {
         if (const MapNodeMeta* meta = progression_.FindMapNodeMeta(node.id)) {
             for (size_t r = 0; r < meta->shapeRewards.size() && r < 3; ++r) {
                 const auto& rw = meta->shapeRewards[r];
-                DrawCardWidget(rw.cardId, rw.targetShape, 5,
+                int rwStar = 0, rwSh = 0, rwMaxSh = 0;
+                QuerySavedCardStarShape(rw.cardId, rwStar, rwSh, rwMaxSh);
+                DrawCardWidget(rw.cardId, rw.targetShape, rwStar,
                                1448.0f + static_cast<float>(r) * 124.0f, 260.0f,
                                0.28f, -18.0f, false, false, true);
             }
         }
 
-        // Center Showcase of Standing Floor Enemies & BOSSes
-        const int animF = static_cast<int>((appTick_ / 5u) % 24u);
+        // Center Showcase of Standing Floor Enemies & BOSSes (static pose frame 0)
         for (size_t e = 0; e < towerPreviewEnemies_.size() && e < 8; ++e) {
             const EnemyDef* ed = catalog_.FindEnemy(towerPreviewEnemies_[e]);
             if (!ed || !sprites_) continue;
@@ -3966,7 +5300,7 @@ void FvmGameApp::RenderTowerCake() {
             const float ex = 640.0f + static_cast<float>(e % 4) * 180.0f;
             const float ey = 576.0f + static_cast<float>(e / 4) * 158.0f;
             const float sc = isBoss ? 0.68f : 1.05f;
-            sprites_->DrawSprite(ed->spriteName, animF, ex, ey, sc, sc, 0.0f, ColorRGBA::White(), -16.0f);
+            sprites_->DrawSprite(ed->spriteName, 0, ex, ey, sc, sc, 0.0f, ColorRGBA::White(), -16.0f);
             if (text_) {
                 text_->DrawTextStyled(ed->name, ex, ey + 42.0f, 17.5,
                                       isBoss ? 0xFFFF9E8Au : 0xFFF5EFE3u, 168.0,
@@ -4008,7 +5342,7 @@ void FvmGameApp::RenderReady() {
     }
 
     const bool allowHov = !townPanels_.IsOpen() && !enemyPreviewModalOpen_ &&
-                          !readyQuitConfirmOpen_ && !islandNoticeOpen_;
+                          !readyQuitConfirmOpen_ && !readyGuideConfirmOpen_ && !islandNoticeOpen_;
 
     // 1. Header: Level name on golden title plaque (498, 39); no custom back button/debug text.
     if (text_) {
@@ -4016,35 +5350,12 @@ void FvmGameApp::RenderReady() {
                               340.0, TextStyleSpec::InkOnLight(true), -10.0f, true, true);
     }
 
-    // 2. Left-Upper Map & Standing Enemy Preview
+    // 2. Left-Upper Clean Map Thumbnail (upstream obj_readyroom_manager/Draw_0.gml:285-293 — no overlaid mice)
     if (sprites_ && !activeLevelCfg_.mapSprite.empty()) {
         sprites_->DrawSpriteStretched(activeLevelCfg_.mapSprite, 0,
                                       136.0f, 95.0f, 634.0f, 398.0f,
                                       ColorRGBA::White(), 10.0f,
                                       ShaderMode::ClipRRect, 136.0f, 95.0f, 634.0f, 398.0f, 18.0f);
-
-        const int idleFrame = static_cast<int>((appTick_ / 6u) % 24u);
-        size_t shown = 0;
-        for (const auto& bid : levelBossIds_) {
-            if (shown >= 6) break;
-            if (const EnemyDef* ed = catalog_.FindEnemy(bid)) {
-                const float px = 575.0f + static_cast<float>(shown % 2) * 86.0f;
-                const float py = 215.0f + static_cast<float>(shown / 2) * 95.0f;
-                sprites_->DrawSprite(ed->spriteName, idleFrame, px, py, 0.68f, 0.68f, 0.0f,
-                                     ColorRGBA::White(), 5.0f);
-                ++shown;
-            }
-        }
-        for (const auto& eid : levelEnemyIds_) {
-            if (shown >= 6) break;
-            if (const EnemyDef* ed = catalog_.FindEnemy(eid)) {
-                const float px = 545.0f + static_cast<float>(shown % 3) * 66.0f;
-                const float py = 215.0f + static_cast<float>(shown / 3) * 108.0f;
-                sprites_->DrawSprite(ed->spriteName, idleFrame, px, py, 0.85f, 0.85f, 0.0f,
-                                     ColorRGBA::White(), 6.0f);
-                ++shown;
-            }
-        }
 
         sprites_->DrawSprite("spr_ready_room_map_border", 0, 453.0f, 294.0f,
                              0.9f, 0.9f, 0.0f, ColorRGBA::White(), 2.0f);
@@ -4059,12 +5370,17 @@ void FvmGameApp::RenderReady() {
     if (text_) {
         char line1[64], line2[64], line3[96];
         std::snprintf(line1, sizeof(line1), "初始火苗：%d", activeLevelCfg_.startingFlame);
-        std::snprintf(line2, sizeof(line2), "战场网格：%d × %d", activeLevelCfg_.mapCols, activeLevelCfg_.mapRows);
-        const char* tfName = (activeLevelCfg_.timeFeature == LevelTimeFeature::Sandstorm) ? "沙漠风暴（防沙/风扇克制）"
-                           : (activeLevelCfg_.timeFeature == LevelTimeFeature::Fog)       ? "黑夜浓雾（油灯照亮/风扇驱散）"
-                           : (activeLevelCfg_.timeFeature == LevelTimeFeature::Night)     ? "黑夜（无自然天降火苗）"
-                                                                                          : "白天（定期天降火苗）";
-        std::snprintf(line3, sizeof(line3), "环境：%s", tfName);
+        if (activeLevelCfg_.timeLimitSec <= 0.0f) {
+            std::snprintf(line2, sizeof(line2), "关卡限时：无");
+        } else {
+            std::snprintf(line2, sizeof(line2), "关卡限时：%d秒",
+                          static_cast<int>(std::lround(activeLevelCfg_.timeLimitSec)));
+        }
+        const char* tfName = (activeLevelCfg_.timeFeature == LevelTimeFeature::Sandstorm) ? "沙漠风暴"
+                           : (activeLevelCfg_.timeFeature == LevelTimeFeature::Fog)       ? "黑夜浓雾"
+                           : (activeLevelCfg_.timeFeature == LevelTimeFeature::Night)     ? "黑夜"
+                                                                                          : "白天";
+        std::snprintf(line3, sizeof(line3), "关卡特性：%s", tfName);
         text_->DrawTextStyled(line1, 150.0f, 380.0f, 20.0, 0xFFFFE685u, 300.0, TextStyleSpec::Body(false), 1.0f);
         text_->DrawTextStyled(line2, 150.0f, 413.0f, 20.0, 0xFFEAF6FFu, 300.0, TextStyleSpec::Body(false), 1.0f);
         text_->DrawTextStyled(line3, 150.0f, 446.0f, 18.5, 0xFFF5EFE2u, 300.0, TextStyleSpec::Body(false), 1.0f);
@@ -4100,7 +5416,13 @@ void FvmGameApp::RenderReady() {
                 const std::string eqG = progression_.GetEquippedWeaponGemAtSlot(saveData_, wSlots[i], j);
                 const GemDef* gd = progression_.FindGem(eqG);
                 if (gd) {
-                    sprites_->DrawSprite(gd->icon, 0, gx, wy, 0.82f, 0.82f, 0.0f, ColorRGBA::White(), 3.0f);
+                    sprites_->DrawSprite(gd->icon, 0, gx, wy, 0.80f, 0.80f, 0.0f, ColorRGBA::White(), 3.0f);
+                    const int gemLv = progression_.GetGemLevel(saveData_, gd->id);
+                    if (gemLv > 0) {
+                        sprites_->DrawSprite("spr_star_slot", std::clamp(gemLv - 1, 0, 15),
+                                             gx - 25.0f, wy - 26.0f, 0.75f, 0.75f, 0.0f,
+                                             ColorRGBA::White(), 2.0f);
+                    }
                 }
             }
         }
@@ -4131,7 +5453,7 @@ void FvmGameApp::RenderReady() {
         }
         if (slotIdx < static_cast<int>(selectedDeckIds_.size()) && !incomingFlight) {
             const std::string& cid = selectedDeckIds_[static_cast<size_t>(slotIdx)];
-            int star = 3, shape = 0, maxShape = 0;
+            int star = 0, shape = 0, maxShape = 0;
             QuerySavedCardStarShape(cid, star, shape, maxShape);
             const bool hov = allowHov && Rect{sx - 38.0f, kReadyDeckY - 46.0f, 76.0f, 92.0f}
                                              .Contains(lastInput_.mouseX, lastInput_.mouseY);
@@ -4191,7 +5513,7 @@ void FvmGameApp::RenderReady() {
             const size_t idx = static_cast<size_t>(r * kReadyPoolCols + c);
             if (idx < availableCardPool_.size()) {
                 const std::string& cid = availableCardPool_[idx];
-                int star = 3, shape = 0, maxShape = 0;
+                int star = 0, shape = 0, maxShape = 0;
                 QuerySavedCardStarShape(cid, star, shape, maxShape);
 
                 bool inDeckOrReturning =
@@ -4276,14 +5598,6 @@ void FvmGameApp::RenderReady() {
                         ty += 25.0f;
                     };
                     drawRewardLine("金币（" + std::to_string(drops.gold) + "）");
-                    int rewardTier = 1;
-                    const std::string tierMap = returnToTowerCake_ ? "tower_cake" : currentMapId_;
-                    if (tierMap == "tower_cake" || tierMap == "volcanic_island") rewardTier = 2;
-                    else if (tierMap == "explore_camp" || tierMap == "undersea_vortex") rewardTier = 3;
-                    else if (tierMap == "floating_island" || tierMap == "volcanic_ruins") rewardTier = 4;
-                    else if (tierMap == "desert_trip") rewardTier = 5;
-                    else if (tierMap == "thunder_snowy") rewardTier = 6;
-                    drawRewardLine("经验（" + std::to_string((firstClear ? 220 : 90) * rewardTier) + "）");
                     std::string itemLine;
                     for (const auto& item : drops.items) {
                         itemLine += materialDisplayName(item.first) + "（" + std::to_string(item.second) + "） ";
@@ -4340,7 +5654,7 @@ void FvmGameApp::RenderReady() {
              deckViewport.Contains(lastInput_.mouseX, lastInput_.mouseY)) &&
             !inspectedCardId_.empty()) {
             if (const CardDef* cdef = catalog_.FindCard(inspectedCardId_)) {
-                int star = 3, shape = 0, maxShape = 0;
+                int star = 0, shape = 0, maxShape = 0;
                 QuerySavedCardStarShape(inspectedCardId_, star, shape, maxShape);
                 const CardShapeStats& st = cdef->GetShape(shape);
                 char title[128];
@@ -4392,7 +5706,44 @@ void FvmGameApp::RenderReady() {
             }
         }
 
-        const int animF = static_cast<int>((appTick_ / 5u) % 24u);
+        // Compute level & difficulty HP multipliers (upstream obj_level_preview & BattleWorld::SpawnEnemy)
+        const int diffTier = std::clamp(progression_.GetGameDifficulty(saveData_), 0, 3);
+        const float diffMul = (diffTier <= 0) ? 0.8f : ((diffTier >= 3) ? 1.2f : 1.0f);
+        float regularLevelRate = 1.0f;
+        for (const auto& w : activeLevelCfg_.waves) {
+            bool foundRate = false;
+            for (const auto& sw : w.subwaves) {
+                for (const auto& sp : sw.spawns) {
+                    if (!sp.isBoss && sp.hpMultiplier > 0.01f) {
+                        regularLevelRate = sp.hpMultiplier;
+                        foundRate = true;
+                        break;
+                    }
+                }
+                if (foundRate) break;
+            }
+            if (foundRate) break;
+        }
+        auto queryBossLevelRate = [this](const std::string& bossId) -> float {
+            for (const auto& w : activeLevelCfg_.waves) {
+                if (w.bossId == bossId && w.boss1HpModify > 0.01f) return w.boss1HpModify;
+                if (w.boss2Id == bossId && w.boss2HpModify > 0.01f) return w.boss2HpModify;
+            }
+            return 1.0f;
+        };
+        auto formatHpLine = [](const char* label, float baseVal, float rate) -> std::string {
+            const long scaled = std::lround(static_cast<double>(baseVal) * static_cast<double>(rate));
+            char buf[96];
+            if (std::fabs(rate - 1.0f) > 0.001f) {
+                std::snprintf(buf, sizeof(buf), "%s%ld（×%.2g）", label, scaled, static_cast<double>(rate));
+            } else {
+                std::snprintf(buf, sizeof(buf), "%s%ld", label, scaled);
+            }
+            return buf;
+        };
+
+        std::string hoverEnemyTitle;
+        std::string hoverEnemyBody;
         if (sprites_) {
             for (int i = 0; i < count; ++i) {
                 const std::string& eid = levelEnemyIds_[static_cast<size_t>(startIdx + i)];
@@ -4400,22 +5751,67 @@ void FvmGameApp::RenderReady() {
                 if (!ed) continue;
                 const float ex = 300.0f + static_cast<float>(i % 10) * 170.0f;
                 const float ey = 300.0f + static_cast<float>(i / 10) * 230.0f;
+                int idleFrames = 1;
+                if (const SpriteMeta* sm = sprites_->FindSprite(ed->spriteName)) {
+                    if (!sm->frames.empty()) idleFrames = std::min(8, static_cast<int>(sm->frames.size()));
+                }
+                const int animF = static_cast<int>((appTick_ / 6u) % static_cast<uint64_t>(std::max(1, idleFrames)));
                 sprites_->DrawSprite(ed->spriteName, animF, ex, ey, 0.95f, 0.95f, 0.0f,
                                      ColorRGBA::White(), -212.0f);
+                if (Rect{ex - 80.0f, ey - 165.0f, 160.0f, 210.0f}.Contains(lastInput_.mouseX, lastInput_.mouseY)) {
+                    hoverEnemyTitle = ed->name;
+                    const float effRate = regularLevelRate * diffMul;
+                    std::string desc = progression_.GetEnemyInfoDescription(ed->id);
+                    if (desc.empty()) desc = ed->description;
+                    hoverEnemyBody = desc;
+                    if (!hoverEnemyBody.empty()) hoverEnemyBody += "\n";
+                    hoverEnemyBody += formatHpLine("生命值：", ed->hp, effRate);
+                    if (ed->shield > 0.0f) {
+                        hoverEnemyBody += "\n" + formatHpLine("防具血量：", ed->shield, effRate);
+                    }
+                }
             }
             for (size_t i = 0; i < levelBossIds_.size() && i < 10; ++i) {
                 const EnemyDef* ed = catalog_.FindEnemy(levelBossIds_[i]);
                 if (!ed) continue;
+                const BossDef* bd = catalog_.FindBoss(ed->id);
                 const float bx = 300.0f + static_cast<float>(i % 5) * 340.0f;
                 const float by = bossRowY + static_cast<float>(i / 5) * 280.0f;
+                int idleFrames = 1;
+                if (const SpriteMeta* sm = sprites_->FindSprite(ed->spriteName)) {
+                    if (!sm->frames.empty()) idleFrames = std::min(8, static_cast<int>(sm->frames.size()));
+                }
+                const int animF = static_cast<int>((appTick_ / 6u) % static_cast<uint64_t>(std::max(1, idleFrames)));
                 sprites_->DrawSprite(ed->spriteName, animF, bx, by, 1.0f, 1.0f, 0.0f,
                                      ColorRGBA::White(), -212.0f);
+                if (Rect{bx - 150.0f, by - 205.0f, 300.0f, 250.0f}.Contains(lastInput_.mouseX, lastInput_.mouseY)) {
+                    hoverEnemyTitle = "[BOSS] " + ed->name;
+                    const float effRate = queryBossLevelRate(ed->id) * diffMul;
+                    const float baseHp = bd ? bd->hp : ed->hp;
+                    std::string desc = progression_.GetEnemyInfoDescription(ed->id);
+                    if (desc.empty()) desc = ed->description;
+                    hoverEnemyBody = desc;
+                    if (!hoverEnemyBody.empty()) hoverEnemyBody += "\n";
+                    hoverEnemyBody += formatHpLine("生命值：", baseHp, effRate);
+                    if (ed->shield > 0.0f) {
+                        hoverEnemyBody += "\n" + formatHpLine("防具血量：", ed->shield, effRate);
+                    }
+                }
             }
             const bool closeHov = SpriteBounds("spr_closemenu_btn", 1830.0f, 64.0f, 1.4f, 1.4f)
                                       .Contains(lastInput_.mouseX, lastInput_.mouseY);
             sprites_->DrawSprite("spr_closemenu_btn", closeHov ? 1 : 0, 1830.0f, 64.0f,
                                  1.4f, 1.4f, 0.0f, ColorRGBA::White(), -214.0f);
         }
+        if (!hoverEnemyTitle.empty() && text_) {
+            DrawTooltipBox(lastInput_.mouseX, lastInput_.mouseY - 12.0f,
+                           hoverEnemyTitle, hoverEnemyBody, -220.0f);
+        }
+    }
+
+    if (readyGuideConfirmOpen_) {
+        DrawConfirmDialog(960.0f, 540.0f, "携带提示", readyGuideConfirmBody_,
+                          lastInput_, -305.0f);
     }
 
     if (readyQuitConfirmOpen_) {
@@ -4432,6 +5828,18 @@ void FvmGameApp::RenderBattle() {
                                awaitingInitialPlayerPlacement_)
                                   ? 1.0f
                                   : std::clamp(renderAlpha_, 0.0f, 1.0f);
+    const bool screenShakeEnabled = progression_.GetConfigFlag(saveData_, "cfg_screen_shake", true);
+    const bool screenFlashEnabled = progression_.GetConfigFlag(saveData_, "cfg_screen_flash", true);
+    const bool showCardHpBar = progression_.GetConfigFlag(saveData_, "cfg_card_hp_bar", false);
+    const bool showEnemyHpBar = progression_.GetConfigFlag(saveData_, "cfg_enemy_hp_bar", false);
+    const bool pauseDim = progression_.GetConfigFlag(saveData_, "cfg_pause_dim", pauseDimEnabled_);
+    float camShakeX = 0.0f;
+    float camShakeY = 0.0f;
+    if (screenShakeEnabled && battleShakeTicks_ > 0) {
+        const float amp = 10.0f * (static_cast<float>(battleShakeTicks_) / 12.0f);
+        camShakeX = std::sin(static_cast<float>(battleShakeTicks_) * 2.3f) * amp;
+        camShakeY = std::cos(static_cast<float>(battleShakeTicks_) * 3.1f) * amp * 0.75f;
+    }
     auto interpPoint = [renderAlpha](float prevX, float prevY, float curX, float curY,
                                      float& outX, float& outY) {
         const float dx = curX - prevX;
@@ -4447,46 +5855,52 @@ void FvmGameApp::RenderBattle() {
 
     // 1. Authentic 1:1 unstretched level background map
     if (sprites_ && !activeLevelCfg_.mapSprite.empty()) {
-        sprites_->DrawSprite(activeLevelCfg_.mapSprite, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f,
+        sprites_->DrawSprite(activeLevelCfg_.mapSprite, 0, camShakeX, camShakeY, 1.0f, 1.0f, 0.0f,
                              ColorRGBA::White(), 500.0f);
     }
 
-    // 1b. Level time-limit countdown (MM:SS, urgent <= 30s)
+    // 1b. Level time-limit countdown (objects/obj_battle_timer_display/Draw_0.gml:1-18:
+    // MM:SS @1.8x y=200 + two centisecond digits @(960+150, 208) & @(960+180, 208) @1.0x when <= 30s)
     const int remainingFrames = battle_.GetRemainingTimeFrames();
     if (remainingFrames >= 0 && sprites_) {
         const int totalSecs = remainingFrames / 60;
         const int mins = totalSecs / 60;
         const int secs = totalSecs % 60;
-        const bool urgent = remainingFrames <= 30 * 60;
+        const bool urgent = (mins <= 0 && secs <= 30);
         const std::string timerSpr = urgent ? "spr_timer_number_urgent" : "spr_timer_number";
         const float tcx = kLogicalWidth * 0.5f;
-        const float tcy = 170.0f;
-        const ColorRGBA timerTint = urgent ? ColorRGBA{1.0f, 0.82f, 0.78f, 1.0f} : ColorRGBA::White();
-        sprites_->DrawSprite(timerSpr, (mins / 10) % 10, tcx - 108.0f, tcy, 1.65f, 1.65f, 0.0f,
-                             timerTint, -216.0f);
-        sprites_->DrawSprite(timerSpr, mins % 10, tcx - 62.0f, tcy, 1.65f, 1.65f, 0.0f,
-                             timerTint, -216.0f);
-        sprites_->DrawSprite("spr_timer_split", urgent ? 1 : 0, tcx, tcy, 1.65f, 1.65f, 0.0f,
-                             timerTint, -216.0f);
-        sprites_->DrawSprite(timerSpr, secs / 10, tcx + 62.0f, tcy, 1.65f, 1.65f, 0.0f,
-                             timerTint, -216.0f);
-        sprites_->DrawSprite(timerSpr, secs % 10, tcx + 108.0f, tcy, 1.65f, 1.65f, 0.0f,
-                             timerTint, -216.0f);
+        const float tcy = 200.0f;
+        if (urgent) {
+            const int cs = ((remainingFrames % 60) * 100) / 60;
+            sprites_->DrawSprite(timerSpr, (cs / 10) % 10, tcx + 150.0f, 208.0f, 1.0f, 1.0f, 0.0f,
+                                 ColorRGBA::White(), -216.0f);
+            sprites_->DrawSprite(timerSpr, cs % 10, tcx + 180.0f, 208.0f, 1.0f, 1.0f, 0.0f,
+                                 ColorRGBA::White(), -216.0f);
+        }
+        sprites_->DrawSprite(timerSpr, (mins / 10) % 10, tcx - 100.0f, tcy, 1.8f, 1.8f, 0.0f,
+                             ColorRGBA::White(), -216.0f);
+        sprites_->DrawSprite(timerSpr, mins % 10, tcx - 50.0f, tcy, 1.8f, 1.8f, 0.0f,
+                             ColorRGBA::White(), -216.0f);
+        sprites_->DrawSprite("spr_timer_split", urgent ? 1 : 0, tcx, tcy, 1.8f, 1.8f, 0.0f,
+                             ColorRGBA::White(), -216.0f);
+        sprites_->DrawSprite(timerSpr, secs / 10, tcx + 50.0f, tcy, 1.8f, 1.8f, 0.0f,
+                             ColorRGBA::White(), -216.0f);
+        sprites_->DrawSprite(timerSpr, secs % 10, tcx + 100.0f, tcy, 1.8f, 1.8f, 0.0f,
+                             ColorRGBA::White(), -216.0f);
     }
 
     // 2. Dynamic Row Guards from BattleWorld
     if (sprites_) {
         for (const RowGuard& g : battle_.GetRowGuards()) {
             if (!g.alive) continue;
-            const int animCount = (g.state == RowGuardState::Idle) ? (g.isCrab ? 8 : 10)
-                                 : (g.state == RowGuardState::Awake) ? (g.isCrab ? 6 : 4)
-                                                                     : (g.isCrab ? 9 : 8);
-            int frame = static_cast<int>((g.timer / 6) % std::max(1, animCount));
+            int totalFrames = 22;
             if (const SpriteMeta* sm = sprites_->FindSprite(g.spriteName)) {
                 if (!sm->frames.empty()) {
-                    frame = std::clamp(frame, 0, static_cast<int>(sm->frames.size()) - 1);
+                    totalFrames = static_cast<int>(sm->frames.size());
                 }
             }
+            const int frame = SpriteAnimSystem::ComputeRowGuardFrame(
+                g.spriteName, g.isCrab, static_cast<int>(g.state), g.timer, totalFrames);
             const float guardScaleX = 1.75f * (g.dirX < 0.0f ? -1.0f : 1.0f);
             float gx = g.x;
             float gy = g.y;
@@ -4494,7 +5908,7 @@ void FvmGameApp::RenderBattle() {
             if (git != prevGuardPos_.end()) {
                 interpPoint(git->second.first, git->second.second, g.x, g.y, gx, gy);
             }
-            sprites_->DrawSprite(g.spriteName, frame, gx, gy + 26.0f, guardScaleX, 1.75f, 0.0f,
+            sprites_->DrawSprite(g.spriteName, frame, gx + camShakeX, gy + 26.0f + camShakeY, guardScaleX, 1.75f, 0.0f,
                                  ColorRGBA::White(), 205.0f - static_cast<float>(g.row) * 20.0f);
         }
     }
@@ -4502,43 +5916,84 @@ void FvmGameApp::RenderBattle() {
     // 3. Chapter Environmental Hazards & Weather
     mapHazards_.Render(renderer_, sprites_, appTick_, renderAlpha);
 
-    // 4. Pure placement ghost preview (obj_card_preview style: no cross-guide bands or colored cells)
+    // 4. Pure placement ghost preview (obj_card_preview style; hidden when quick_placement is enabled)
+    const bool quickPlaceEnabled = progression_.GetConfigFlag(saveData_, "cfg_quick_place", false);
     const GridCoord hoverGc = battle_.WorldToGrid(lastInput_.mouseX, lastInput_.mouseY + 35.0f);
     EntityId shovelHighlightCardId = kInvalidEntityId;
     const auto& slots = battle_.GetSlots();
+    const std::string prevPlacedCardId = SpriteAnimSystem::GetBattlePrevPlacedCardId(battle_);
+    int prevPlacedCardShape = 0;
+    if (!prevPlacedCardId.empty()) {
+        int pStar = 0, pMaxSh = 0;
+        QuerySavedCardStarShape(prevPlacedCardId, pStar, prevPlacedCardShape, pMaxSh);
+    }
     if (hoverGc.valid && holdingShovel_) {
         if (const GridCell* cell = battle_.GetCell(hoverGc.col, hoverGc.row)) {
-            int bestPriority = -1;
-            for (int layer = 3; layer >= 0; --layer) {
-                const EntityId id = cell->cardLayers[layer];
+            for (CardLayer layer : kShovelLayerOrder) {
+                const EntityId id = cell->cardLayers[static_cast<int>(layer)];
                 if (id == kInvalidEntityId) continue;
-                CardBase* c = battle_.FindCard(id);
-                if (!c || !c->alive) continue;
-                const int prio = 3 - layer;
-                if (prio > bestPriority) {
-                    bestPriority = prio;
+                const CardBase* c = battle_.FindCard(id);
+                if (c != nullptr && c->alive && c->canShovelRemove && c->cardId != "player") {
                     shovelHighlightCardId = id;
+                    break;
                 }
             }
         }
-    } else if (hoverGc.valid && heldSlotIdx_ >= 0 && heldSlotIdx_ < static_cast<int>(slots.size())) {
+        if (shovelHighlightCardId == kInvalidEntityId) {
+            for (CardLayer layer : kShovelLayerOrder) {
+                for (const auto& up : battle_.GetCards()) {
+                    const CardBase* c = up.get();
+                    if (c != nullptr && c->alive && c->canShovelRemove && c->cardId != "player" &&
+                        c->layer == layer && c->gridCol == hoverGc.col && c->gridRow == hoverGc.row) {
+                        shovelHighlightCardId = c->id;
+                        break;
+                    }
+                }
+                if (shovelHighlightCardId != kInvalidEntityId) break;
+            }
+        }
+    } else if (!quickPlaceEnabled && hoverGc.valid && heldSlotIdx_ >= 0 &&
+               heldSlotIdx_ < static_cast<int>(slots.size())) {
         const auto& heldSlot = slots[static_cast<size_t>(heldSlotIdx_)];
-        const bool valid = battle_.CanPlaceCard(heldSlot.cardId, hoverGc.col, hoverGc.row);
+        const bool valid = battle_.CanPlaceCard(heldSlot.cardId, hoverGc.col, hoverGc.row, heldSlot.shape);
         if (valid && sprites_) {
             const WorldPos wp = battle_.GridToWorld(hoverGc.col, hoverGc.row);
-            sprites_->DrawSprite(CardSpriteName(heldSlot.cardId, heldSlot.shape), 0, wp.x, wp.y + 22.0f,
+            const std::string ghostSpr = (heldSlot.cardId == "magic_chicken" && !prevPlacedCardId.empty())
+                ? CardSpriteName(prevPlacedCardId, prevPlacedCardShape)
+                : CardSpriteName(heldSlot.cardId, heldSlot.shape);
+            sprites_->DrawSprite(ghostSpr, 0,
+                                 wp.x + camShakeX, wp.y + 22.0f + camShakeY,
                                  1.8f, 1.8f, 0.0f, ColorRGBA{1.0f, 1.0f, 1.0f, 0.5f}, 255.0f);
         }
     }
 
-    // 5. Render planted cards
+    // 5. Render planted cards (water ripples, per-card state-machine animIndex, star badges, parsnip wind shield, ladders, HP bars)
+    const int waterRippleFrame = static_cast<int>((battle_.GetBattleTick() / 5u) % 4u);
+    std::vector<std::pair<int, int>> parsnipCenters;
+    for (const auto& up : battle_.GetCards()) {
+        const CardBase* c = up.get();
+        if (c != nullptr && c->alive && c->cardId == "parsnip_salad") {
+            parsnipCenters.emplace_back(c->gridCol, c->gridRow);
+        }
+    }
+    int parsnipShieldFrameCount = 1;
+    if (!parsnipCenters.empty() && sprites_) {
+        if (const SpriteMeta* sm = sprites_->FindSprite("spr_parsnip_salad_effect")) {
+            if (!sm->frames.empty()) parsnipShieldFrameCount = static_cast<int>(sm->frames.size());
+        }
+    }
+    const int parsnipShieldFrame = static_cast<int>(
+        (battle_.GetBattleTick() / 5u) % static_cast<uint64_t>(std::max(1, parsnipShieldFrameCount)));
+    float interpPlayerWorldX = -99999.0f;
+    float interpPlayerWorldY = -99999.0f;
     for (const auto& up : battle_.GetCards()) {
         const CardBase* c = up.get();
         if (!c || !c->alive) continue;
+        const bool isPlayerCard = (c->cardId == "player");
         const float layerOffset = (c->layer == CardLayer::Base) ? 12.0f
                                 : (c->layer == CardLayer::Overlay) ? -6.0f : 0.0f;
         const float depth = 200.0f - static_cast<float>(c->gridRow) * 20.0f + layerOffset;
-        const int animFrame = static_cast<int>((battle_.GetBattleTick() / 5u) % 24u);
+        int animFrame = std::max(0, static_cast<int>(c->animIndex));
 
         ColorRGBA tint = c->isSlowdown ? ColorRGBA{0.65f, 0.85f, 1.0f, 1.0f} : ColorRGBA::White();
         if (c->id == shovelHighlightCardId) {
@@ -4547,7 +6002,7 @@ void FvmGameApp::RenderBattle() {
 
         ShaderMode sh = ShaderMode::Normal;
         float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
-        if (c->flashValue > 0.0f) {
+        if (screenFlashEnabled && c->flashValue > 0.0f) {
             sh = ShaderMode::HitEffect;
             p0 = 1.0f - std::clamp(c->flashValue / 200.0f, 0.0f, 1.0f);
             p1 = p2 = p3 = 0.85f;
@@ -4569,66 +6024,233 @@ void FvmGameApp::RenderBattle() {
         if (spr.empty() || (sprites_ && sprites_->FindSprite(spr) == nullptr)) {
             spr = CardSpriteName(c->cardId, c->shape);
         }
-        const float drawX = c->x;
-        const float drawY = c->y + footOffset;
+        float cardWorldX = c->x;
+        float cardWorldY = c->y;
+        auto cit = prevCardPos_.find(c->id);
+        if (cit != prevCardPos_.end()) {
+            interpPoint(cit->second.first, cit->second.second, c->x, c->y, cardWorldX, cardWorldY);
+        }
+        const float drawX = cardWorldX + camShakeX;
+        const float drawY = cardWorldY + footOffset + camShakeY;
+        if (isPlayerCard) {
+            interpPlayerWorldX = cardWorldX;
+            interpPlayerWorldY = cardWorldY + footOffset;
+        }
+
+        // 5a. Upstream obj_in_water_effect (spr_in_water_2) on lilypad / direct-water plants
+        if (sprites_ && c->cardId != "player") {
+            const GridCell* cCell = battle_.GetCell(c->gridCol, c->gridRow);
+            if (cCell && cCell->terrain == TerrainType::Water) {
+                const CardDef* cDef = battle_.FindCardDef(c->cardId);
+                if (!cDef) cDef = catalog_.FindCard(c->cardId);
+                const bool isLilypad = (c->layer == CardLayer::Base) ||
+                    (cDef && cDef->GetShape(c->shape).plantType == "lilypad");
+                const bool isAquaticPlant = (c->layer == CardLayer::Main) &&
+                    (c->shapeFeature == "water" ||
+                     (cDef && (cDef->featureType == "water" ||
+                               cDef->GetShape(c->shape).featureType == "water")));
+                if (isLilypad || isAquaticPlant) {
+                    sprites_->DrawSprite("spr_in_water_2", waterRippleFrame, drawX, drawY,
+                                         1.8f, 1.8f, 0.0f,
+                                         ColorRGBA{1.0f, 1.0f, 1.0f, cardAlpha}, depth + 5.0f);
+                }
+            }
+        }
+
+        // Upstream obj_player_character/Create_0.gml:22 uses image_xscale = image_yscale = 1.6 (regular cards use 1.8).
+        const float cardScale = isPlayerCard ? 1.6f : 1.8f;
         bool drew = false;
         if (sprites_) {
             if (c->isMedusaStatue) {
-                drew = sprites_->DrawSprite("spr_medusa_statue", 0, drawX, drawY, 1.8f, 1.8f, 0.0f,
+                int statueFrames = 12;
+                if (const SpriteMeta* sm = sprites_->FindSprite("spr_medusa_statue")) {
+                    if (!sm->frames.empty()) statueFrames = static_cast<int>(sm->frames.size());
+                }
+                const int statueF = static_cast<int>((battle_.GetBattleTick() / 5u) %
+                                                     static_cast<uint64_t>(std::max(1, statueFrames)));
+                drew = sprites_->DrawSprite("spr_medusa_statue", statueF, drawX, drawY, cardScale, cardScale, 0.0f,
                                             tint, depth, sh, p0, p1, p2, p3);
             } else {
-                drew = sprites_->DrawSprite(spr, animFrame, drawX, drawY, 1.8f, 1.8f, 0.0f,
+                if (const SpriteMeta* sm = sprites_->FindSprite(spr)) {
+                    if (!sm->frames.empty()) {
+                        animFrame = std::clamp(animFrame, 0, static_cast<int>(sm->frames.size()) - 1);
+                    }
+                }
+                drew = sprites_->DrawSprite(spr, animFrame, drawX, drawY, cardScale, cardScale, 0.0f,
                                             tint, depth, sh, p0, p1, p2, p3);
             }
         }
         if (!drew) {
             SpriteDrawCmd fb{};
-            fb.x = c->x; fb.y = c->y; fb.w = 72.0f; fb.h = 72.0f;
+            fb.x = c->x + camShakeX; fb.y = c->y + camShakeY; fb.w = 72.0f; fb.h = 72.0f;
             fb.originX = 0.5f; fb.originY = 0.5f;
             fb.color = ColorRGBA::FromU32(0xF5B041FFu);
             fb.color.a = cardAlpha;
             fb.depth = depth;
             renderer_->Submit(fb);
         }
-        if (c->isFrozen && !c->isMedusaStatue && sprites_) {
-            sprites_->DrawSprite("spr_mouse_frozen", 0, drawX, drawY + 95.0f, 1.8f, 1.8f, 0.0f,
-                                 ColorRGBA{1.0f, 1.0f, 1.0f, cardAlpha}, depth - 1.0f);
-        }
-        if (c->state == CardState::Sleep && !c->isMedusaStatue && sprites_) {
-            const int sleepFrame = static_cast<int>((battle_.GetBattleTick() / 8u) % 6u);
-            sprites_->DrawSprite("spr_card_sleep", sleepFrame, drawX, drawY - 8.0f,
-                                 1.8f, 1.8f, 0.0f,
-                                 ColorRGBA{1.0f, 1.0f, 1.0f, cardAlpha}, depth - 1.0f);
+
+        // 5b. Upstream banding_star_obj (obj_stars: spr_star_4..16 + spr_star_slot for 1..3 stars)
+        if (c->star >= 1 && c->cardId != "player" && sprites_) {
+            const int clampedStar = std::clamp(c->star, 1, 16);
+            bool drewStar = false;
+            if (clampedStar >= 4) {
+                const std::string starSpr = "spr_star_" + std::to_string(clampedStar);
+                if (const SpriteMeta* sm = sprites_->FindSprite(starSpr)) {
+                    const int fCount = std::max(1, static_cast<int>(sm->frames.size()));
+                    const int starFrame = (fCount > 1)
+                        ? static_cast<int>((battle_.GetBattleTick() / 6u) % static_cast<uint64_t>(fCount))
+                        : 0;
+                    drewStar = sprites_->DrawSprite(starSpr, starFrame, drawX, drawY - 5.0f,
+                                                    1.6f, 1.6f, 0.0f,
+                                                    ColorRGBA{1.0f, 1.0f, 1.0f, cardAlpha}, depth - 1.0f);
+                }
+            }
+            if (!drewStar) {
+                // spr_star_slot has origin (18, 18); offset (+10, +5) centers badge at (drawX, drawY - 5)
+                sprites_->DrawSprite("spr_star_slot", clampedStar - 1, drawX + 10.0f, drawY + 5.0f,
+                                     1.1f, 1.1f, 0.0f,
+                                     ColorRGBA{1.0f, 1.0f, 1.0f, cardAlpha}, depth - 1.0f);
+            }
         }
 
-        if (c->hp < c->maxHp && c->maxHp >= 450.0f) {
+        if (c->isFrozen && !c->isMedusaStatue && sprites_) {
+            sprites_->DrawSprite("spr_mouse_frozen", 0, drawX, drawY + 95.0f, 1.8f, 1.8f, 0.0f,
+                                 ColorRGBA{1.0f, 1.0f, 1.0f, cardAlpha}, depth - 1.1f);
+        }
+        if (c->state == CardState::Sleep && !c->isMedusaStatue &&
+            !SpriteAnimSystem::HasBuiltInWakeAnim(*c) && sprites_) {
+            const int sleepFrame = static_cast<int>((battle_.GetBattleTick() / 8u) % 6u);
+            sprites_->DrawSprite("spr_card_sleep", sleepFrame, drawX - 15.0f, drawY - 20.0f,
+                                 1.8f, 1.8f, 0.0f,
+                                 ColorRGBA{1.0f, 1.0f, 1.0f, cardAlpha}, depth - 1.2f);
+        }
+
+        // Upstream obj_card_parent/Draw_0.gml:29-34: persistent 5x5 parsnip_salad wind shield (including self)
+        if (!parsnipCenters.empty() && !isPlayerCard && c->layer != CardLayer::Floating && sprites_) {
+            bool inParsnip5x5 = false;
+            for (const auto& pc : parsnipCenters) {
+                if (std::abs(c->gridCol - pc.first) <= 2 && std::abs(c->gridRow - pc.second) <= 2) {
+                    inParsnip5x5 = true;
+                    break;
+                }
+            }
+            if (inParsnip5x5) {
+                sprites_->DrawSprite("spr_parsnip_salad_effect", parsnipShieldFrame,
+                                     drawX, drawY - 95.0f, 1.8f, 1.8f, 0.0f,
+                                     ColorRGBA{1.0f, 1.0f, 1.0f, cardAlpha}, depth - 1.4f);
+            }
+        }
+
+        // 5c. Card HP bar independently controlled by cfg_card_hp_bar (with cfg_hp_bar_mode fallback)
+        if (showCardHpBar && c->hp > 0.0f && c->hp < c->maxHp && c->layer != CardLayer::Floating) {
             const float bw = 58.0f;
             const float ratio = std::clamp(c->hp / std::max(1.0f, c->maxHp), 0.0f, 1.0f);
-            DrawRoundedPanel({c->x - bw * 0.5f, c->y - 44.0f, bw, 7.0f}, 0x000000B0u, 3.0f, depth - 2.0f);
-            DrawRoundedPanel({c->x - bw * 0.5f + 1.0f, c->y - 43.0f, (bw - 2.0f) * ratio, 5.0f},
-                             0x5CE65CFFu, 2.5f, depth - 3.0f);
+            const float barY = (c->layer == CardLayer::Base) ? (c->y + 10.0f + camShakeY)
+                             : (c->layer == CardLayer::Overlay) ? (c->y - 54.0f + camShakeY)
+                                                                : (c->y - 44.0f + camShakeY);
+            const uint32_t barCol = (c->layer == CardLayer::Base) ? 0xFFE04CFFu
+                                  : (c->layer == CardLayer::Overlay) ? 0x7CFC4CFFu
+                                                                     : 0x5CE65CFFu;
+            DrawRoundedPanel({c->x + camShakeX - bw * 0.5f, barY, bw, 7.0f}, 0x000000B0u, 3.0f, depth - 2.0f);
+            DrawRoundedPanel({c->x + camShakeX - bw * 0.5f + 1.0f, barY + 1.0f, (bw - 2.0f) * ratio, 5.0f},
+                             barCol, 2.5f, depth - 3.0f);
         }
     }
 
-    // 6. Render enemies & BOSSes
-    const EnemyBase* activeBoss = nullptr;
-    int activeBossCount = 0;
+    // 5d. Upstream obj_ladder (spr_ladder) rendered on cells with cell->hasLadder
+    for (int r = 0; r < battle_.GetRows(); ++r) {
+        for (int col = 0; col < battle_.GetCols(); ++col) {
+            const GridCell* cell = battle_.GetCell(col, r);
+            if (!cell || !cell->hasLadder) continue;
+            const CardBase* hostCard = nullptr;
+            const CardLayer prioLayers[3] = {CardLayer::Overlay, CardLayer::Main, CardLayer::Base};
+            for (CardLayer l : prioLayers) {
+                const EntityId cid = cell->cardLayers[static_cast<int>(l)];
+                if (cid == kInvalidEntityId) continue;
+                const CardBase* cand = battle_.FindCard(cid);
+                if (cand && cand->alive && cand->cardId != "player") {
+                    hostCard = cand;
+                    break;
+                }
+            }
+            if (!hostCard) {
+                for (const auto& up : battle_.GetCards()) {
+                    const CardBase* cand = up.get();
+                    if (cand && cand->alive && cand->cardId != "player" &&
+                        cand->layer != CardLayer::Floating &&
+                        cand->gridCol == col && cand->gridRow == r) {
+                        hostCard = cand;
+                        break;
+                    }
+                }
+            }
+            if (!hostCard) continue;
+            const float hostFootOffset = (hostCard->layer == CardLayer::Base) ? 10.0f : 22.0f;
+            const float lx = hostCard->x + 20.0f + camShakeX;
+            const float ly = hostCard->y + hostFootOffset + 10.0f + camShakeY;
+            const float lAlpha = std::clamp(hostCard->drawAlpha, 0.0f, 1.0f);
+            const float lDepth = 200.0f - static_cast<float>(r) * 20.0f - 7.5f;
+            if (!sprites_ || !sprites_->DrawSprite("spr_ladder", 0, lx, ly, 1.8f, 1.8f, 0.0f,
+                                                   ColorRGBA{1.0f, 1.0f, 1.0f, lAlpha}, lDepth)) {
+                DrawRoundedPanel({lx - 18.0f, ly - 90.0f, 36.0f, 90.0f}, 0xB88644E0u, 4.0f, lDepth);
+            }
+        }
+    }
+
+    // 6. Render enemies & BOSSes (+ water ripples, frozen/scared/stun overlays, HP bars)
+    int stunFrameCount = 7;
+    if (sprites_) {
+        if (const SpriteMeta* sm = sprites_->FindSprite("spr_mouse_stun")) {
+            if (!sm->frames.empty()) stunFrameCount = static_cast<int>(sm->frames.size());
+        }
+    }
+    auto isSubBossEntityId = [](const std::string& eid) -> bool {
+        return eid == "mouse_train_1_body" || eid == "mouse_train_2_body" ||
+               eid == "mouse_train_3_body" || eid == "thor_body" || eid == "iron_man";
+    };
+    auto bossAlreadyStoresGmlYOffset = [](const std::string& eid) -> bool {
+        // Worlds 1-3 BOSSes & train carriages store upstream GML y = GridToWorld.y + 30..33 directly in e->y,
+        // whereas regular enemies and World 4 BOSSes store e->y = GridToWorld.y (+34 added at draw time).
+        return eid == "mario_mouse" || eid == "arno" || eid == "temple_pharaoh" ||
+               eid == "olaf_mouse" || eid == "ice_giant_mouse" || eid == "elsa_mouse" ||
+               eid == "ice_residue" || eid == "rumble" || eid == "abyss_pharaoh" ||
+               eid == "pink_paul" || eid == "blonde_mary" || eid == "pete" ||
+               eid == "hells_messenger" || eid == "needle_baron" || eid == "fog_julie" ||
+               eid == "lieutenant_buzz" || eid == "irritable_jack" || eid == "hot_vajra" ||
+               eid == "huang_xiaoming" || eid == "angelababy" ||
+               eid == "mouse_train_1" || eid == "mouse_train_1_body" ||
+               eid == "captain_america_mouse" || eid == "iron_man_mouse" || eid == "iron_man" ||
+               eid == "mouse_train_2" || eid == "mouse_train_2_body";
+    };
+    std::vector<const EnemyBase*> activeBosses;
+    const EnemyBase* fallbackBoss = nullptr;
     for (const auto& up : battle_.GetEnemies()) {
         const EnemyBase* e = up.get();
         if (!e || !e->alive) continue;
-        if (e->isBoss) {
-            activeBoss = e;
-            ++activeBossCount;
+        if (e->isBoss && e->hp > 0.0f && !isSubBossEntityId(e->enemyId)) {
+            if (catalog_.FindBoss(e->enemyId) != nullptr) {
+                activeBosses.push_back(e);
+            } else if (!fallbackBoss) {
+                fallbackBoss = e;
+            }
         }
 
         const float depth = 195.0f - static_cast<float>(e->gridRow) * 20.0f - (e->isBoss ? 5.0f : 0.0f);
-        const int animFrame = static_cast<int>((battle_.GetBattleTick() / 5u) % 32u);
+        int animFrame = std::max(0, static_cast<int>(e->animIndex));
+        if (sprites_ && !e->spriteName.empty()) {
+            if (const SpriteMeta* sm = sprites_->FindSprite(e->spriteName)) {
+                if (!sm->frames.empty()) {
+                    animFrame = std::clamp(animFrame, 0, static_cast<int>(sm->frames.size()) - 1);
+                }
+            }
+        }
         ColorRGBA tint = e->isFrozen ? ColorRGBA{0.45f, 0.80f, 1.0f, 1.0f}
                        : e->isSlowdown ? ColorRGBA{0.68f, 0.88f, 1.0f, 1.0f}
                                        : ColorRGBA::White();
         ShaderMode sh = ShaderMode::Normal;
         float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
-        if (e->flashValue > 0.0f) {
+        if (screenFlashEnabled && e->flashValue > 0.0f) {
             sh = ShaderMode::HitEffect;
             p0 = 1.0f - std::clamp(e->flashValue / 200.0f, 0.0f, 1.0f);
             p1 = p2 = p3 = 0.9f;
@@ -4636,7 +6258,8 @@ void FvmGameApp::RenderBattle() {
 
         const float enemyAlpha = std::clamp(e->drawAlpha, 0.0f, 1.0f);
         tint.a = std::clamp(tint.a * enemyAlpha, 0.0f, 1.0f);
-        const float scaleY = e->isBoss ? 1.5f : 1.8f;
+        // Upstream obj_enemy_parent/Create_0.gml:1-2 & all 48 BOSSes use image_xscale = image_yscale = 1.8.
+        const float scaleY = 1.8f;
         const float signedScale = (e->drawScaleX < 0.0f) ? std::min(-0.01f, e->drawScaleX)
                                                          : std::max(0.01f, e->drawScaleX);
         const float scaleX = scaleY * signedScale;
@@ -4646,12 +6269,15 @@ void FvmGameApp::RenderBattle() {
         if (eit != prevEnemyPos_.end()) {
             interpPoint(eit->second.first, eit->second.second, e->x, e->y, enemyDrawX, enemyDrawY);
         }
+        const float drawEx = enemyDrawX + camShakeX;
+        const float enemyFootOffset = bossAlreadyStoresGmlYOffset(e->enemyId) ? 0.0f : 34.0f;
+        const float enemyBaseY = enemyDrawY + enemyFootOffset + camShakeY;
         bool drew = sprites_ && !e->spriteName.empty() &&
-                    sprites_->DrawSprite(e->spriteName, animFrame, enemyDrawX, enemyDrawY + 34.0f,
+                    sprites_->DrawSprite(e->spriteName, animFrame, drawEx, enemyBaseY,
                                          scaleX, scaleY, 0.0f, tint, depth, sh, p0, p1, p2, p3);
         if (!drew) {
             SpriteDrawCmd fb{};
-            fb.x = enemyDrawX; fb.y = enemyDrawY;
+            fb.x = drawEx; fb.y = enemyDrawY + camShakeY;
             fb.w = (e->isBoss ? 130.0f : 74.0f) * std::fabs(signedScale);
             fb.h = e->isBoss ? 150.0f : 88.0f;
             fb.originX = 0.5f; fb.originY = 0.5f;
@@ -4661,10 +6287,42 @@ void FvmGameApp::RenderBattle() {
             renderer_->Submit(fb);
         }
 
-        if (!e->isBoss && (e->hp < e->maxHp || e->shieldHp > 0.0f)) {
+        // Upstream water enemy surface ripple (spr_in_water_2)
+        if (sprites_ && !e->isBoss && e->feature == TargetFeature::Water) {
+            const GridCoord egc = battle_.WorldToGrid(e->x, e->y);
+            const GridCell* eCell = egc.valid ? battle_.GetCell(egc.col, egc.row) : nullptr;
+            if (eCell && eCell->terrain == TerrainType::Water) {
+                sprites_->DrawSprite("spr_in_water_2", waterRippleFrame,
+                                     drawEx - 15.0f, enemyBaseY - 38.0f,
+                                     1.8f, 1.8f, 0.0f,
+                                     ColorRGBA{1.0f, 1.0f, 1.0f, enemyAlpha}, depth - 0.5f);
+            }
+        }
+
+        // Upstream obj_enemy_parent/Draw_0.gml status overlays: frozen, scared, stunned
+        if (e->isFrozen && sprites_) {
+            sprites_->DrawSprite("spr_mouse_frozen", 0, drawEx, enemyBaseY + 50.0f,
+                                 1.8f, 1.8f, 0.0f,
+                                 ColorRGBA{1.0f, 1.0f, 1.0f, enemyAlpha}, depth - 1.0f);
+        }
+        if (e->isScare && sprites_) {
+            sprites_->DrawSprite("spr_mouse_scared", 0, drawEx - 45.0f, enemyBaseY - 125.0f,
+                                 1.8f, 1.8f, 0.0f,
+                                 ColorRGBA{1.0f, 1.0f, 1.0f, enemyAlpha}, depth - 1.2f);
+        }
+        if ((e->isStun || e->stunTimer > 0) && sprites_) {
+            const int nStun = std::max(1, stunFrameCount);
+            const int stunFrame = (nStun - ((std::max(0, e->stunTimer) / 5) % nStun)) % nStun;
+            sprites_->DrawSprite("spr_mouse_stun", stunFrame, drawEx - 20.0f, enemyBaseY - 150.0f,
+                                 1.8f, 1.8f, 0.0f,
+                                 ColorRGBA{1.0f, 1.0f, 1.0f, enemyAlpha}, depth - 1.3f);
+        }
+
+        // Enemy HP bar independently controlled by cfg_enemy_hp_bar (with cfg_hp_bar_mode fallback)
+        if (showEnemyHpBar && !e->isBoss && e->hp > 0.0f && (e->hp < e->maxHp || e->shieldHp > 0.0f)) {
             const float bw = 62.0f;
-            const float bx = enemyDrawX - bw * 0.5f;
-            const float by = enemyDrawY - 54.0f;
+            const float bx = drawEx - bw * 0.5f;
+            const float by = enemyDrawY + camShakeY - 54.0f;
             DrawRoundedPanel({bx, by, bw, 8.0f}, 0x0E0E0ECCu, 4.0f, depth - 2.0f);
             const float ratio = std::clamp(e->hp / std::max(1.0f, e->maxHp), 0.0f, 1.0f);
             DrawRoundedPanel({bx + 1.0f, by + 1.0f, (bw - 2.0f) * ratio, 6.0f},
@@ -4672,12 +6330,53 @@ void FvmGameApp::RenderBattle() {
         }
     }
 
-    // 7. Render bullets
+    // 6b. Render dying enemy fall-over animations + spinning parabolic armor drops (obj_enemy_armor)
+    if (sprites_) {
+        for (const auto& d : dyingEnemies_) {
+            if (d.spriteName.empty() || d.alpha <= 0.01f) continue;
+            const int step = std::min(d.frameCount - 1, d.ageTicks / std::max(1, d.flashSpeed));
+            int frame = std::max(0, d.startFrame + std::max(0, step));
+            if (const SpriteMeta* sm = sprites_->FindSprite(d.spriteName)) {
+                if (!sm->frames.empty()) {
+                    frame = std::clamp(frame, 0, static_cast<int>(sm->frames.size()) - 1);
+                }
+            }
+            const float depth = 196.0f - static_cast<float>(d.gridRow) * 20.0f;
+            sprites_->DrawSprite(d.spriteName, frame, d.x + camShakeX, d.y + 34.0f + camShakeY,
+                                 d.scaleX, d.scaleY, 0.0f,
+                                 ColorRGBA{1.0f, 1.0f, 1.0f, std::clamp(d.alpha, 0.0f, 1.0f)},
+                                 depth);
+        }
+        for (const auto& ad : armorDrops_) {
+            if (ad.spriteName.empty() || ad.alpha <= 0.01f) continue;
+            int frame = std::max(0, ad.frame);
+            if (const SpriteMeta* sm = sprites_->FindSprite(ad.spriteName)) {
+                if (!sm->frames.empty()) {
+                    frame = std::clamp(frame, 0, static_cast<int>(sm->frames.size()) - 1);
+                }
+            }
+            const float rotRad = -ad.angleDeg * (3.1415926535f / 180.0f);
+            const float depth = 194.5f - static_cast<float>(ad.gridRow) * 20.0f;
+            sprites_->DrawSprite(ad.spriteName, frame, ad.x + camShakeX, ad.y + camShakeY,
+                                 ad.scale, ad.scale, rotRad,
+                                 ColorRGBA{1.0f, 1.0f, 1.0f, std::clamp(ad.alpha, 0.0f, 1.0f)},
+                                 depth);
+        }
+    }
+
+    // 7. Render bullets (driven by per-bullet animIndex & SpriteAnimSystem::GetBulletVisualTransform)
     for (const auto& up : battle_.GetBullets()) {
         const BulletBase* b = up.get();
         if (!b || !b->alive) continue;
         const float depth = 185.0f - static_cast<float>(b->row) * 20.0f;
-        const int animFrame = static_cast<int>((battle_.GetBattleTick() / 3u) % 8u);
+        int animFrame = std::max(0, static_cast<int>(b->animIndex));
+        if (sprites_ && !b->spriteName.empty()) {
+            if (const SpriteMeta* sm = sprites_->FindSprite(b->spriteName)) {
+                if (!sm->frames.empty()) {
+                    animFrame = std::clamp(animFrame, 0, static_cast<int>(sm->frames.size()) - 1);
+                }
+            }
+        }
         float bulletDrawX = b->x;
         float bulletDrawY = b->y;
         auto bit = prevBulletPos_.find(b->id);
@@ -4685,25 +6384,92 @@ void FvmGameApp::RenderBattle() {
             interpPoint(bit->second.first, bit->second.second, b->x, b->y,
                         bulletDrawX, bulletDrawY);
         }
+        bulletDrawX += camShakeX;
+        bulletDrawY += camShakeY;
+        const BulletVisualTransform bxf = SpriteAnimSystem::GetBulletVisualTransform(b->id);
         bool drew = sprites_ && !b->spriteName.empty() &&
                     sprites_->DrawSprite(b->spriteName, animFrame, bulletDrawX, bulletDrawY,
-                                         1.8f, 1.8f, 0.0f, ColorRGBA::White(), depth);
+                                         1.8f * bxf.scaleX, 1.8f * bxf.scaleY, bxf.rotationRad,
+                                         ColorRGBA::White(), depth);
         if (!drew) {
             SpriteDrawCmd fb{};
-            fb.x = bulletDrawX; fb.y = bulletDrawY; fb.w = 24.0f; fb.h = 24.0f;
+            fb.x = bulletDrawX; fb.y = bulletDrawY;
+            fb.w = 24.0f * std::fabs(bxf.scaleX);
+            fb.h = 24.0f * std::fabs(bxf.scaleY);
             fb.originX = 0.5f; fb.originY = 0.5f;
+            fb.rotationRad = bxf.rotationRad;
             fb.color = ColorRGBA::FromU32(0xFFE066FFu);
             fb.depth = depth;
             renderer_->Submit(fb);
         }
     }
 
-    // 8. Collectible flames + flying orbs + transient VFX + floating labels
+    // 7b. Render transient enemy/BOSS projectiles, missiles, boomerangs, and persistent puddles/holes
+    for (const auto& tp : SpriteAnimSystem::GetTransientProjectiles()) {
+        if (tp.spriteName.empty() || tp.alpha <= 0.004f) continue;
+        float tx = tp.x;
+        float ty = tp.y;
+        if (tp.trackKey != 0u) {
+            auto pit = prevTransientProjPos_.find(tp.trackKey);
+            if (pit != prevTransientProjPos_.end()) {
+                const float jumpSq = (tp.x - pit->second.first) * (tp.x - pit->second.first) +
+                                     (tp.y - pit->second.second) * (tp.y - pit->second.second);
+                if (jumpSq <= 240.0f * 240.0f) {
+                    interpPoint(pit->second.first, pit->second.second, tp.x, tp.y, tx, ty);
+                }
+            }
+        }
+        tx += camShakeX;
+        ty += camShakeY;
+        int frame = std::max(0, tp.frame);
+        if (sprites_) {
+            if (const SpriteMeta* sm = sprites_->FindSprite(tp.spriteName)) {
+                if (!sm->frames.empty()) {
+                    frame = std::clamp(frame, 0, static_cast<int>(sm->frames.size()) - 1);
+                }
+            }
+        }
+        const float depth = 185.0f - static_cast<float>(tp.gridRow) * 20.0f + tp.depthOffset;
+        const ColorRGBA col{1.0f, 1.0f, 1.0f, std::clamp(tp.alpha, 0.0f, 1.0f)};
+        const bool drew = sprites_ &&
+                          sprites_->DrawSprite(tp.spriteName, frame, tx, ty,
+                                               tp.scaleX, tp.scaleY, tp.rotationRad, col, depth);
+        if (!drew) {
+            SpriteDrawCmd fb{};
+            fb.x = tx;
+            fb.y = ty;
+            fb.w = 24.0f;
+            fb.h = 24.0f;
+            fb.originX = 0.5f;
+            fb.originY = 0.5f;
+            fb.rotationRad = tp.rotationRad;
+            fb.color = ColorRGBA{1.0f, 0.45f, 0.25f, col.a};
+            fb.depth = depth;
+            renderer_->Submit(fb);
+        }
+    }
+
+    // 8. Collectible flames (spr_flame_small when value < 25 per obj_goblet_lamp/Other_11.gml) + 30-frame FlyingFlameOrb
+    int flameFrameCount = 10;
+    int smallFlameFrameCount = 10;
+    if (sprites_) {
+        if (const SpriteMeta* sm = sprites_->FindSprite("spr_flame")) {
+            if (!sm->frames.empty()) flameFrameCount = static_cast<int>(sm->frames.size());
+        }
+        if (const SpriteMeta* smSmall = sprites_->FindSprite("spr_flame_small")) {
+            if (!smSmall->frames.empty()) smallFlameFrameCount = static_cast<int>(smSmall->frames.size());
+        } else {
+            smallFlameFrameCount = flameFrameCount;
+        }
+    }
     for (const auto& fl : battle_.GetFlames()) {
         if (fl.collected) continue;
-        const int animFrame = static_cast<int>((appTick_ / 4u) % 12u);
-        const float bob = std::sin(static_cast<float>(appTick_ + fl.id * 17u) * 0.10f) * 4.0f;
-        const float s = (fl.value < 20) ? 1.25f : 1.72f;
+        const float flAlpha = std::clamp(SpriteAnimSystem::GetFlameAlpha(fl.id), 0.0f, 1.0f);
+        if (flAlpha <= 0.004f) continue;
+        const bool isSmallFlame = (fl.value < 25);
+        const char* flSpr = isSmallFlame ? "spr_flame_small" : "spr_flame";
+        const int flFrames = isSmallFlame ? smallFlameFrameCount : flameFrameCount;
+        const int animFrame = static_cast<int>((appTick_ / 4u) % static_cast<uint64_t>(std::max(1, flFrames)));
         float flameDrawX = fl.x;
         float flameDrawY = fl.y;
         auto fit = prevFlamePos_.find(fl.id);
@@ -4711,20 +6477,27 @@ void FvmGameApp::RenderBattle() {
             interpPoint(fit->second.first, fit->second.second, fl.x, fl.y,
                         flameDrawX, flameDrawY);
         }
-        if (!sprites_ || !sprites_->DrawSprite("spr_flame", animFrame, flameDrawX, flameDrawY + bob,
-                                               s, s, 0.0f, ColorRGBA::White(), -50.0f)) {
+        flameDrawX += camShakeX;
+        flameDrawY += camShakeY;
+        if (!sprites_ || !sprites_->DrawSprite(flSpr, animFrame, flameDrawX, flameDrawY,
+                                               1.60f, 1.60f, 0.0f, ColorRGBA{1.0f, 1.0f, 1.0f, flAlpha}, -50.0f)) {
+            const uint32_t fa = static_cast<uint32_t>(std::lround(255.0f * flAlpha)) & 0xFFu;
             DrawRoundedPanel({flameDrawX - 24.0f, flameDrawY - 24.0f, 48.0f, 48.0f},
-                             0xFF9F1CFFu, 24.0f, -50.0f);
+                             0xFF9F1C00u | fa, 24.0f, -50.0f);
         }
     }
     for (const auto& ff : flyingFlames_) {
         if (!sprites_) continue;
+        const bool isSmallFlame = (ff.value < 25);
+        const char* flSpr = isSmallFlame ? "spr_flame_small" : "spr_flame";
+        const int flFrames = isSmallFlame ? smallFlameFrameCount : flameFrameCount;
         const float visualAge = std::max(0.0f, static_cast<float>(ff.age) + (renderAlpha - 1.0f));
-        const float t = EaseInQuad(visualAge / static_cast<float>(std::max(1, ff.duration)));
-        const float fx = ff.startX + (425.0f - ff.startX) * t;
-        const float fy = ff.startY + (82.0f - ff.startY) * t - std::sin(t * 3.1415926f) * 42.0f;
-        const float sc = 1.65f * (1.0f - 0.35f * t);
-        sprites_->DrawSprite("spr_flame", static_cast<int>((appTick_ / 3u) % 12u), fx, fy,
+        const float t = EaseOutQuad(visualAge / static_cast<float>(std::max(1, ff.duration)));
+        const float fx = ff.startX + (420.0f - ff.startX) * t;
+        const float fy = ff.startY + (70.0f - ff.startY) * t;
+        const float sc = 1.60f * (1.0f - 0.30f * t);
+        const int ffFrame = static_cast<int>((appTick_ / 3u) % static_cast<uint64_t>(std::max(1, flFrames)));
+        sprites_->DrawSprite(flSpr, ffFrame, fx, fy,
                              sc, sc, 0.0f, {1.0f, 1.0f, 1.0f, 1.0f - 0.25f * t}, -235.0f);
     }
     for (const auto& v : activeVfx_) {
@@ -4734,7 +6507,7 @@ void FvmGameApp::RenderBattle() {
         if (sm && !sm->frames.empty()) {
             frame = (v.age * static_cast<int>(sm->frames.size())) / std::max(1, v.duration);
         }
-        sprites_->DrawSprite(v.spriteName, frame, v.x, v.y, v.scale, v.scale, 0.0f,
+        sprites_->DrawSprite(v.spriteName, frame, v.x + camShakeX, v.y + camShakeY, v.scale, v.scale, 0.0f,
                              ColorRGBA::White(), -70.0f);
     }
     if (text_) {
@@ -4750,7 +6523,7 @@ void FvmGameApp::RenderBattle() {
     const bool showHotkeys = (deviceType_ == "2in1" || !lastInput_.lastWasTouch);
 
     if (sprites_) {
-        const float shakeX = (flameWarningTicks_ > 0)
+        const float shakeX = (screenShakeEnabled && flameWarningTicks_ > 0)
             ? (std::sin(static_cast<float>(flameWarningTicks_) * 1.4f) * 6.0f)
             : 0.0f;
         const ColorRGBA flameTint = (flameWarningTicks_ > 0)
@@ -4790,21 +6563,29 @@ void FvmGameApp::RenderBattle() {
         const float cx = BattleSlotX(static_cast<int>(i));
         const float cy = BattleSlotY(static_cast<int>(i));
         const int cost = battle_.GetEffectiveSlotCost(i);
-        const bool affordable = (battle_.GetFlame() >= cost);
+        const bool isMagicChicken = (slots[i].cardId == "magic_chicken");
+        const bool magicChickenReady = (!isMagicChicken || !prevPlacedCardId.empty());
+        const bool affordable = magicChickenReady && (battle_.GetFlame() >= cost);
         const bool selected = (static_cast<int>(i) == heldSlotIdx_);
         const bool hov = Rect{cx - 44.0f, cy - 58.0f, 88.0f, 116.0f}
                              .Contains(lastInput_.mouseX, lastInput_.mouseY);
-        const int hk = (showHotkeys && i < 10) ? static_cast<int>((i + 1) % 10) : -1;
+        const std::string hkLabel = showHotkeys ? GetSlotHotkeyLabel(static_cast<int>(i)) : std::string();
 
-        if (i < slotReadyFlashTicks_.size() && slotReadyFlashTicks_[i] > 0) {
+        if (screenFlashEnabled && i < slotReadyFlashTicks_.size() && slotReadyFlashTicks_[i] > 0) {
             DrawRoundedPanel({cx - 46.0f, cy - 61.0f, 92.0f, 122.0f},
                              0xFFF275B0u, 12.0f, -208.0f);
         }
 
+        const std::string& iconOvId = (isMagicChicken && !prevPlacedCardId.empty())
+            ? prevPlacedCardId : std::string();
+        const int iconOvShape = (isMagicChicken && !prevPlacedCardId.empty())
+            ? prevPlacedCardShape : -1;
+
         DrawCardWidget(slots[i].cardId, slots[i].shape, slots[i].star,
                        cx, cy, 0.33f, -212.0f,
                        false, selected, hov, true, affordable,
-                       slots[i].cooldownRemaining, slots[i].maxCooldown, hk, cost);
+                       slots[i].cooldownRemaining, slots[i].maxCooldown,
+                       hkLabel, cost, iconOvId, iconOvShape);
     }
 
     // Four-tier shovel slot & icon
@@ -4822,10 +6603,10 @@ void FvmGameApp::RenderBattle() {
         }
     }
 
-    // Minimal original-style speed text (top-left) and small Menu button (top-right).
+    // Minimal original-style speed text (top-left, comfortable 26px left margin) and small Menu button (top-right).
     if (text_) {
         const char* spdText = (speedMultiplier_ >= 2) ? "加速:开（shift）" : "加速:关（shift）";
-        text_->DrawTextStyled(spdText, 12.0f, 25.0f, 20.0, 0xFFFFFFFFu, 280.0,
+        text_->DrawTextStyled(spdText, 26.0f, 25.0f, 20.0, 0xFFFFFFFFu, 280.0,
                               TextStyleSpec::Button(false), -220.0f);
     }
     {
@@ -4835,96 +6616,161 @@ void FvmGameApp::RenderBattle() {
     }
 
     if (battle_.IsPaused() && !pauseMenuOpen_ && !awaitingInitialPlayerPlacement_ &&
-        battle_.GetOutcome() == BattleOutcome::InProgress && text_) {
-        text_->DrawTextStyled("暂停中", 960.0f, 540.0f, 30.0, 0xFFFFFFFFu, 220.0,
-                              TextStyleSpec::Title(true), -225.0f, true, true);
+        battle_.GetOutcome() == BattleOutcome::InProgress) {
+        if (pauseDim) {
+            DrawRoundedPanel({0.0f, 0.0f, kLogicalWidth, kLogicalHeight}, 0x00000080u, 0.0f, -224.0f);
+        }
+        if (text_) {
+            text_->DrawTextStyled("暂停中", 960.0f, 540.0f, 30.0, 0xFFFFFFFFu, 220.0,
+                                  TextStyleSpec::Title(true), -225.0f, true, true);
+        }
+    }
+
+    if (screenFlashEnabled && screenFlashTicks_ > 0 && battle_.GetOutcome() == BattleOutcome::InProgress) {
+        const float flashAlpha = std::clamp(
+            0.45f * (static_cast<float>(screenFlashTicks_) / static_cast<float>(std::max(1, screenFlashMaxTicks_))),
+            0.0f, 0.65f);
+        const uint32_t alphaByte = static_cast<uint32_t>(std::lround(flashAlpha * 255.0f)) & 0xFFu;
+        DrawRoundedPanel({0.0f, 0.0f, kLogicalWidth, kLogicalHeight},
+                         (screenFlashRgb_ & 0xFFFFFF00u) | alphaByte, 0.0f, -380.0f);
     }
 
     // ==================== 10. Bottom-Right Wave Progress Bar ====================
-    if (sprites_) {
-        const float px = 1835.0f;
+    // Upstream objects/obj_level_progress_bar/Draw_0.gml:1-124 & Step_2.gml:1-16:
+    // Pioneer (1..eliteWave) & Elite (eliteWave+1..totW) 2-segment subwave-synced progress + flags;
+    // completely hide bar/flags/wave-digits during BOSS stage, leaving only level name + 2-char colored difficulty!
+    if (activeBosses.empty() && fallbackBoss != nullptr) {
+        activeBosses.push_back(fallbackBoss);
+    }
+    if (sprites_ || text_) {
+        // Keep 24.6px right margin for spr_level_progress_bg_right (53 * 1.8 = 95.4px wide).
+        const float px = 1800.0f;
         const float py = 1048.0f;
-        const int curW = battle_.GetCurrentWave();
-        const int totW = std::max(1, battle_.GetTotalWaves());
-        const float prog = std::clamp(static_cast<float>(curW) / static_cast<float>(totW), 0.0f, 1.0f);
+        const BattleWaveProgressInfo wp = SpriteAnimSystem::QueryBattleWaveProgress(battle_);
+        const bool allowEliteAndBoss = isCustomLabBattle_ || saveData_.eliteUnlocked;
+        const bool isBossStage = allowEliteAndBoss && (!activeBosses.empty() || wp.inBossStage);
 
-        sprites_->DrawSprite("spr_level_progress_bg_right", 0, px, py, 1.8f, 1.8f, 0.0f, ColorRGBA::White(), -210.0f);
-        sprites_->DrawSprite("spr_level_progress_bg_middle", 0, px, py, 65.0f, 0.9f, 0.0f, ColorRGBA::White(), -210.0f);
-        sprites_->DrawSprite("spr_level_progress_bg_left", 0, px - 260.0f, py, 0.9f, 0.9f, 0.0f, ColorRGBA::White(), -210.0f);
+        if (!isBossStage && sprites_) {
+            const float prog = std::clamp(wp.segmentProgress, 0.0f, 1.0f);
 
-        if (prog > 0.005f) {
-            sprites_->DrawSprite("spr_level_progress_bar", 0, px + 3.6f, py,
-                                 130.0f * prog + 1.8f, 1.8f, 0.0f, ColorRGBA::White(), -212.0f);
-        }
-        const int flags = std::clamp(totW, 1, 10);
-        const float interval = 260.0f / static_cast<float>(flags);
-        for (int i = 0; i < flags; ++i) {
-            const float fy = (i < curW) ? py : (py + 12.0f);
-            sprites_->DrawSprite("spr_level_progress_flag", 0,
-                                 px - static_cast<float>(i + 1) * interval, fy,
-                                 0.45f, 0.45f, 0.0f, ColorRGBA::White(), -213.0f);
-        }
-        sprites_->DrawSprite("spr_level_progress_icon", 0, px - 260.0f * prog, py,
-                             0.9f, 0.9f, 0.0f, ColorRGBA::White(), -214.0f);
+            sprites_->DrawSprite("spr_level_progress_bg_right", 0, px, py, 1.8f, 1.8f, 0.0f, ColorRGBA::White(), -210.0f);
+            sprites_->DrawSprite("spr_level_progress_bg_middle", 0, px, py, 65.0f, 0.9f, 0.0f, ColorRGBA::White(), -210.0f);
+            sprites_->DrawSprite("spr_level_progress_bg_left", 0, px - 260.0f, py, 0.9f, 0.9f, 0.0f, ColorRGBA::White(), -210.0f);
 
-        sprites_->DrawSprite("spr_level_wave_text", 0, px - 340.0f, py - 38.0f,
-                             1.8f, 1.8f, 0.0f, ColorRGBA::White(), -212.0f);
-        if (curW < 10) {
-            sprites_->DrawSprite("spr_level_wave_number", curW % 10, px - 340.0f, py - 38.0f,
-                                 1.8f, 1.8f, 0.0f, ColorRGBA::White(), -213.0f);
-        } else {
-            sprites_->DrawSprite("spr_level_wave_number", (curW / 10) % 10, px - 350.0f, py - 38.0f,
-                                 1.8f, 1.8f, 0.0f, ColorRGBA::White(), -213.0f);
-            sprites_->DrawSprite("spr_level_wave_number", curW % 10, px - 330.0f, py - 38.0f,
-                                 1.8f, 1.8f, 0.0f, ColorRGBA::White(), -213.0f);
+            if (prog > 0.001f) {
+                sprites_->DrawSprite("spr_level_progress_bar", 0, px + 3.6f, py,
+                                     130.0f * prog + 1.8f, 1.8f, 0.0f, ColorRGBA::White(), -212.0f);
+            }
+            const int flags = std::clamp(wp.segmentTotalWaves, 1, 16);
+            const float interval = 260.0f / static_cast<float>(flags);
+            for (int i = 0; i < flags; ++i) {
+                const float fy = (i < wp.completedWavesInSegment) ? py : (py + 15.0f);
+                sprites_->DrawSprite("spr_level_progress_flag", 0,
+                                     px - static_cast<float>(i + 1) * interval, fy,
+                                     0.45f, 0.45f, 0.0f, ColorRGBA::White(), -213.0f);
+            }
+            sprites_->DrawSprite("spr_level_progress_icon", 0, px - 260.0f * prog, py,
+                                 0.9f, 0.9f, 0.0f, ColorRGBA::White(), -214.0f);
+
+            const int dispW = std::max(0, wp.displayWaveNumber);
+            sprites_->DrawSprite("spr_level_wave_text", 0, px - 340.0f, py - 40.0f,
+                                 1.8f, 1.8f, 0.0f, ColorRGBA::White(), -212.0f);
+            if (dispW < 10) {
+                sprites_->DrawSprite("spr_level_wave_number", dispW % 10, px - 340.0f, py - 40.0f,
+                                     1.8f, 1.8f, 0.0f, ColorRGBA::White(), -213.0f);
+            } else {
+                sprites_->DrawSprite("spr_level_wave_number", (dispW / 10) % 10, px - 350.0f, py - 40.0f,
+                                     1.8f, 1.8f, 0.0f, ColorRGBA::White(), -213.0f);
+                sprites_->DrawSprite("spr_level_wave_number", dispW % 10, px - 330.0f, py - 40.0f,
+                                     1.8f, 1.8f, 0.0f, ColorRGBA::White(), -213.0f);
+            }
         }
 
         if (text_) {
-            text_->DrawTextStyled(activeBattleNode_.name, px - 252.0f, py - 52.0f, 16.0,
-                                  hardMode_ ? 0xFFFF9A84u : 0xFFB6FF7Au, 290.0,
+            const int diff = std::clamp(progression_.GetGameDifficulty(saveData_), 0, 3);
+            static constexpr const char* kShortDiffNames[4] = {"美味", "火山", "浮空", "星际"};
+            static constexpr uint32_t kShortDiffColors[4] = {
+                0xFF00FF00u, // c_lime
+                0xFF00FFFFu, // c_aqua
+                0xFFFF3B30u, // c_red
+                0xFFC864FFu, // c_purple
+            };
+            float nameW = 0.0f, nameH = 0.0f;
+            text_->MeasureText(activeBattleNode_.name, 17.5, 220.0, TextStyleSpec::Button(false), nameW, nameH);
+            text_->DrawTextStyled(activeBattleNode_.name, px - 250.0f, py - 42.0f, 17.5,
+                                  0xFFFFFFFFu, 220.0,
+                                  TextStyleSpec::Button(false), -214.0f, false, true);
+            text_->DrawTextStyled(kShortDiffNames[diff], px - 236.0f + nameW, py - 42.0f, 17.5,
+                                  kShortDiffColors[diff], 80.0,
                                   TextStyleSpec::Button(false), -214.0f, false, true);
         }
     }
 
-    // ==================== 11. Authentic BOSS HP Bar ====================
-    if (activeBoss && sprites_) {
-        const float bx = 540.0f;
-        const float by = 1022.0f;
+    // 10b. Upstream obj_huge_wave_text banner (spr_huge_wave: frame 1 = elite wave, frame 0 = huge wave)
+    if (hugeWaveBannerActive_ && hugeWaveBannerAlpha_ > 0.004f && sprites_) {
+        const float bs = 1.8f * std::max(0.05f, hugeWaveBannerScale_);
+        const int bFrame = hugeWaveBannerElite_ ? 1 : 0;
+        sprites_->DrawSprite("spr_huge_wave", bFrame, 960.0f, 540.0f,
+                             bs, bs, 0.0f,
+                             ColorRGBA{1.0f, 1.0f, 1.0f, std::clamp(hugeWaveBannerAlpha_, 0.0f, 1.0f)},
+                             -248.0f);
+    }
+
+    // ==================== 11. Authentic Stacked BOSS HP Bar(s) (obj_boss_hpbar) ====================
+    if (!activeBosses.empty() && sprites_) {
+        const bool multiBoss = (activeBosses.size() >= 2);
+        const float bx = multiBoss ? 600.0f : 540.0f;
         const float barW = 540.0f;
-        const float hpRate = std::clamp(activeBoss->hp / std::max(1.0f, activeBoss->maxHp), 0.0f, 1.0f);
+        const size_t maxBars = std::min<size_t>(activeBosses.size(), 3);
+        for (size_t bi = 0; bi < maxBars; ++bi) {
+            const EnemyBase* boss = activeBosses[bi];
+            const float by = 1022.0f - static_cast<float>(bi) * 40.0f;
+            const float hpRate = std::clamp(boss->hp / std::max(1.0f, boss->maxHp), 0.0f, 1.0f);
 
-        DrawRoundedPanel({bx, by + 2.0f, barW + 26.0f, 28.0f}, 0x261010D8u, 6.0f, -238.0f);
-        sprites_->DrawSprite("spr_boss_hpbar_bar", 0, bx, by + 16.0f,
-                             ((barW + 30.0f) * hpRate) * 0.5f, 1.8f, 0.0f, ColorRGBA::White(), -240.0f);
-        sprites_->DrawSprite("spr_boss_hpbar_icon_bg", 0, bx, by, 0.9f, 0.9f, 0.0f, ColorRGBA::White(), -241.0f);
-        sprites_->DrawSprite("spr_boss_hpbar_left", 0, bx, by + 16.0f, 0.45f, 0.45f, 0.0f, ColorRGBA::White(), -242.0f);
-        sprites_->DrawSprite("spr_boss_hpbar_middle", 0, bx + 16.2f, by + 16.0f, barW / 3.0f, 1.8f, 0.0f, ColorRGBA::White(), -242.0f);
-        sprites_->DrawSprite("spr_boss_hpbar_right", 0, bx + 16.2f + barW, by + 16.0f, 0.9f, 0.9f, 0.0f, ColorRGBA::White(), -242.0f);
-        sprites_->DrawSprite("spr_boss_hpbar_name", 0, bx, by - 14.0f, 0.9f, 0.9f, 0.0f, ColorRGBA::White(), -242.0f);
-        sprites_->DrawSprite(BossAvatarSprite(catalog_, activeBoss->enemyId), 0, bx - 46.0f, by,
-                             1.45f, 1.45f, 0.0f, ColorRGBA::White(), -243.0f);
-
-        if (text_) {
-            std::string title = activeBoss->name;
-            if (activeBossCount > 1) {
-                title += " (×" + std::to_string(activeBossCount) + ")";
+            DrawRoundedPanel({bx, by + 2.0f, barW + 26.0f, 28.0f}, 0x032E4FD8u, 6.0f, -238.0f);
+            sprites_->DrawSprite("spr_boss_hpbar_bar", 0, bx, by + 16.0f,
+                                 ((barW + 30.0f) * hpRate) * 0.5f, 1.8f, 0.0f, ColorRGBA::White(), -240.0f);
+            if (!multiBoss) {
+                sprites_->DrawSprite("spr_boss_hpbar_icon_bg", 0, bx, by, 0.9f, 0.9f, 0.0f, ColorRGBA::White(), -241.0f);
             }
-            text_->DrawTextStyled(title, bx + 70.0f, by - 26.0f, 19.0, 0xFFFFF3C4u,
-                                  220.0, TextStyleSpec::Body(true), -244.0f, true, true);
-            char hpStr[96];
-            std::snprintf(hpStr, sizeof(hpStr), "%.0f / %.0f (%d%%)",
-                          std::max(0.0f, activeBoss->hp), activeBoss->maxHp,
-                          static_cast<int>(std::round(hpRate * 100.0f)));
-            const float barCenterX = bx + (16.2f + barW) * 0.5f;
-            text_->DrawTextStyled(hpStr, barCenterX, by + 16.0f, 18.5, 0xFFFFFFFFu,
-                                  barW, TextStyleSpec::HudDigit(true), -244.0f, true, true);
+            sprites_->DrawSprite("spr_boss_hpbar_left", 0, bx, by + 16.0f, 0.45f, 0.45f, 0.0f, ColorRGBA::White(), -242.0f);
+            sprites_->DrawSprite("spr_boss_hpbar_middle", 0, bx + 16.2f, by + 16.0f, barW / 3.0f, 1.8f, 0.0f, ColorRGBA::White(), -242.0f);
+            sprites_->DrawSprite("spr_boss_hpbar_right", 0, bx + 16.2f + barW, by + 16.0f, 0.9f, 0.9f, 0.0f, ColorRGBA::White(), -242.0f);
+            if (!multiBoss) {
+                sprites_->DrawSprite("spr_boss_hpbar_name", 0, bx, by - 14.0f, 0.9f, 0.9f, 0.0f, ColorRGBA::White(), -242.0f);
+                sprites_->DrawSprite(BossAvatarSprite(catalog_, boss->enemyId), 0, bx - 46.0f, by,
+                                     1.45f, 1.45f, 0.0f, ColorRGBA::White(), -243.0f);
+            } else {
+                // Upstream obj_boss_hpbar/Draw_0.gml:43-51 places nameplate to the left of each stacked bar.
+                sprites_->DrawSprite("spr_boss_hpbar_name", 0, bx - 135.0f, by + 28.0f, 0.9f, 0.9f, 0.0f,
+                                     ColorRGBA::White(), -242.0f);
+            }
+
+            if (text_) {
+                if (!multiBoss) {
+                    text_->DrawTextStyled(boss->name, bx + 70.0f, by - 26.0f, 19.0, 0xFFFFF3C4u,
+                                          220.0, TextStyleSpec::Body(true), -244.0f, true, true);
+                } else {
+                    text_->DrawTextStyled(boss->name, bx - 66.0f, by + 16.0f, 17.5, 0xFFFFF3C4u,
+                                          136.0, TextStyleSpec::Body(true), -244.0f, true, true);
+                }
+                char hpStr[96];
+                std::snprintf(hpStr, sizeof(hpStr), "%.0f / %.0f (%d%%)",
+                              std::max(0.0f, boss->hp), boss->maxHp,
+                              static_cast<int>(std::round(hpRate * 100.0f)));
+                const float barCenterX = bx + (16.2f + barW) * 0.5f;
+                text_->DrawTextStyled(hpStr, barCenterX, by + 16.0f, 18.5, 0xFFFFFFFFu,
+                                      barW, TextStyleSpec::HudDigit(true), -244.0f, true, true);
+            }
         }
     }
 
-    // 11b. BattlePlayerSystem: active gem HUD/cooldowns, release banners, gem FX
-    playerSys_.Render(renderer_, sprites_, text_, battle_, lastInput_, appTick_);
+    // 11b. BattlePlayerSystem: handheld weapon (0-px synced with platform interp & camShake),
+    //      active gem HUD/cooldowns, release banners, and gem FX.
+    playerSys_.Render(renderer_, sprites_, text_, battle_, lastInput_, appTick_,
+                      camShakeX, camShakeY, interpPlayerWorldX, interpPlayerWorldY);
 
-    // 12. Auto-pause protagonist placement tip, ground ghost & pointer follower.
+    // 12. Auto-pause protagonist placement tip, ground ghost & pointer follower (both 1.6f per obj_player_character).
     if (awaitingInitialPlayerPlacement_ && !pauseMenuOpen_ && sprites_) {
         const std::string pspr = playerSys_.GetPlayerSpriteName();
         const GridCoord agc = battle_.WorldToGrid(lastInput_.mouseX, lastInput_.mouseY + 35.0f);
@@ -4933,7 +6779,7 @@ void FvmGameApp::RenderBattle() {
             sprites_->DrawSprite(pspr, 0, wp.x, wp.y + 22.0f, 1.6f, 1.6f, 0.0f,
                                  ColorRGBA{1.0f, 1.0f, 1.0f, 0.5f}, 310.0f);
         }
-        sprites_->DrawSprite(pspr, 0, lastInput_.mouseX, lastInput_.mouseY, 1.8f, 1.8f, 0.0f,
+        sprites_->DrawSprite(pspr, 0, lastInput_.mouseX, lastInput_.mouseY, 1.6f, 1.6f, 0.0f,
                              ColorRGBA::White(), -300.0f);
         sprites_->DrawSprite("spr_place_player_tip", 0, 960.0f, 540.0f, 1.8f, 1.8f, 0.0f,
                              ColorRGBA::White(), -390.0f);
@@ -4944,7 +6790,11 @@ void FvmGameApp::RenderBattle() {
         const bool showFollower = draggingAction_ || !lastInput_.lastWasTouch;
         if (showFollower) {
             const auto& heldSlot = slots[static_cast<size_t>(heldSlotIdx_)];
-            sprites_->DrawSprite(CardSpriteName(heldSlot.cardId, heldSlot.shape), 0,
+            const std::string followerSpr =
+                (heldSlot.cardId == "magic_chicken" && !prevPlacedCardId.empty())
+                    ? CardSpriteName(prevPlacedCardId, prevPlacedCardShape)
+                    : CardSpriteName(heldSlot.cardId, heldSlot.shape);
+            sprites_->DrawSprite(followerSpr, 0,
                                  lastInput_.mouseX, lastInput_.mouseY,
                                  1.8f, 1.8f, 0.0f, ColorRGBA::White(), -300.0f);
         }
@@ -4955,7 +6805,7 @@ void FvmGameApp::RenderBattle() {
 
     // ==================== 14. Authentic spr_pause_menu Dialog ====================
     if (pauseMenuOpen_) {
-        if (pauseDimEnabled_) {
+        if (pauseDim) {
             DrawRoundedPanel({0.0f, 0.0f, kLogicalWidth, kLogicalHeight}, 0x00000080u, 0.0f, -400.0f);
         }
         if (sprites_) {
@@ -5003,34 +6853,12 @@ void FvmGameApp::RenderBattle() {
     // ==================== 15. Authentic Two-Stage Victory / Defeat Settlement ====================
     if (battle_.GetOutcome() != BattleOutcome::InProgress) {
         const bool win = (battle_.GetOutcome() == BattleOutcome::Victory);
-        DrawRoundedPanel({0.0f, 0.0f, kLogicalWidth, kLogicalHeight}, 0x000000B2u, 0.0f, -500.0f);
+        const uint32_t veilRgba = (win && settlementStage_ == 1) ? 0x000000DEu : 0x000000B2u;
+        DrawRoundedPanel({0.0f, 0.0f, kLogicalWidth, kLogicalHeight}, veilRgba, 0.0f, -500.0f);
 
         if (win && settlementStage_ == 1) {
-            // Second stage: left stats / right rewards, white text on dark overlay.
+            // Second stage: left stats / right rewards with deep translucent cards & crisp dark-outlined text.
             if (text_) {
-                const int totalSec = static_cast<int>(battle_.GetBattleTick() / 60u);
-                text_->DrawTextStyled("通关统计", 630.0f, 225.0f, 24.0, 0xFFFFFFFFu, 420.0,
-                                      TextStyleSpec::Button(false), -510.0f);
-                char timeLine[96];
-                std::snprintf(timeLine, sizeof(timeLine), "通关时间：%d:%02d",
-                              totalSec / 60, totalSec % 60);
-                char cardLossLine[96];
-                std::snprintf(cardLossLine, sizeof(cardLossLine), "卡片损失：%d", battle_.GetCardLossCount());
-                char catLossLine[96];
-                std::snprintf(catLossLine, sizeof(catLossLine), "猫损失：%d", battle_.GetCatLossCount());
-                const int difficulty = progression_.GetGameDifficulty(saveData_);
-                const std::string diffLine = "难度：" + progression_.GetDifficultyName(difficulty);
-                text_->DrawTextStyled(timeLine, 630.0f, 260.0f, 22.0, 0xFFFFFFFFu, 460.0,
-                                      TextStyleSpec::Body(false), -510.0f);
-                text_->DrawTextStyled(cardLossLine, 630.0f, 288.0f, 22.0, 0xFFFFFFFFu, 460.0,
-                                      TextStyleSpec::Body(false), -510.0f);
-                text_->DrawTextStyled(catLossLine, 630.0f, 316.0f, 22.0, 0xFFFFFFFFu, 460.0,
-                                      TextStyleSpec::Body(false), -510.0f);
-                text_->DrawTextStyled(diffLine, 630.0f, 344.0f, 22.0, 0xFFFFFFFFu, 460.0,
-                                      TextStyleSpec::Body(false), -510.0f);
-
-                text_->DrawTextStyled("关卡奖励", 1200.0f, 225.0f, 24.0, 0xFFFFFFFFu, 520.0,
-                                      TextStyleSpec::Button(false), -510.0f);
                 auto cardName = [this](const std::string& id) -> std::string {
                     if (const CardDef* cd = catalog_.FindCard(id)) return cd->GetShape(0).name;
                     return id;
@@ -5054,9 +6882,6 @@ void FvmGameApp::RenderBattle() {
                         const LevelDropTable& drops = lastVictoryFirstClear_
                             ? meta->firstClearDrops : meta->repeatDrops;
                         rightLines.push_back("金币（" + std::to_string(drops.gold) + "）");
-                        if (lastVictorySummary_.expGranted > 0) {
-                            rightLines.push_back("经验：+" + std::to_string(lastVictorySummary_.expGranted));
-                        }
                         if (lastVictoryFirstClear_) {
                             rightLines.push_back("技能：" + std::to_string(drops.skillLevelUnlock) + "级");
                             std::string itemLine;
@@ -5124,18 +6949,58 @@ void FvmGameApp::RenderBattle() {
                     } else if (levelId == "champagne_island_water") {
                         rightLines.push_back("你已解锁精英段，击败洞君和阿诺各一次以解锁神殿");
                         yellowLast = true;
+                    } else if (levelId == "tower_cake_35_3") {
+                        rightLines.push_back("你已在背包内的“冒险战绩”中获得勋章");
+                        yellowLast = true;
                     }
                 }
-                float ry = 260.0f;
+
+                // Low-key dark translucent backing panels behind left stats & right rewards
+                const float rightH = std::max(204.0f, 82.0f + static_cast<float>(rightLines.size()) * 28.0f);
+                DrawRoundedPanel({596.0f, 202.0f, 448.0f, 204.0f}, 0xF0C46C34u, 17.0f, -504.0f);
+                DrawRoundedPanel({598.0f, 204.0f, 444.0f, 200.0f}, 0x0D121AD8u, 15.0f, -505.0f);
+                DrawRoundedPanel({1166.0f, 202.0f, 616.0f, rightH + 4.0f}, 0xF0C46C34u, 17.0f, -504.0f);
+                DrawRoundedPanel({1168.0f, 204.0f, 612.0f, rightH}, 0x0D121AD8u, 15.0f, -505.0f);
+
+                TextStyleSpec outlinedBody = TextStyleSpec::Body(false);
+                outlinedBody.outlinePx = 2.0f;
+                outlinedBody.outlineArgb = 0xEE090603u;
+                outlinedBody.shadowOffsetY = 1.6f;
+                outlinedBody.shadowArgb = 0xAA000000u;
+
+                const int totalSec = static_cast<int>(battle_.GetBattleTick() / 60u);
+                text_->DrawTextStyled("通关统计", 630.0f, 224.0f, 24.5, 0xFFFFE484u, 380.0,
+                                      TextStyleSpec::Title(false), -510.0f);
+                char timeLine[96];
+                std::snprintf(timeLine, sizeof(timeLine), "通关时间：%d:%02d",
+                              totalSec / 60, totalSec % 60);
+                char cardLossLine[96];
+                std::snprintf(cardLossLine, sizeof(cardLossLine), "卡片损失：%d", battle_.GetCardLossCount());
+                char catLossLine[96];
+                std::snprintf(catLossLine, sizeof(catLossLine), "猫损失：%d", battle_.GetCatLossCount());
+                const int difficulty = progression_.GetGameDifficulty(saveData_);
+                const std::string diffLine = "难度：" + progression_.GetDifficultyName(difficulty);
+                text_->DrawTextStyled(timeLine, 630.0f, 266.0f, 21.5, 0xFFFFFFFFu, 388.0,
+                                      outlinedBody, -510.0f);
+                text_->DrawTextStyled(cardLossLine, 630.0f, 296.0f, 21.5, 0xFFFFFFFFu, 388.0,
+                                      outlinedBody, -510.0f);
+                text_->DrawTextStyled(catLossLine, 630.0f, 326.0f, 21.5, 0xFFFFFFFFu, 388.0,
+                                      outlinedBody, -510.0f);
+                text_->DrawTextStyled(diffLine, 630.0f, 356.0f, 21.5, 0xFFFFFFFFu, 388.0,
+                                      outlinedBody, -510.0f);
+
+                text_->DrawTextStyled("关卡奖励", 1200.0f, 224.0f, 24.5, 0xFFFFE484u, 520.0,
+                                      TextStyleSpec::Title(false), -510.0f);
+                float ry = 266.0f;
                 for (size_t i = 0; i < rightLines.size(); ++i) {
                     const bool isHint = yellowLast && (i + 1 == rightLines.size());
                     const uint32_t col = isHint ? 0xFFFFE680u : 0xFFFFFFFFu;
-                    text_->DrawTextStyled(rightLines[i], 1200.0f, ry, 21.0, col, 650.0,
-                                          TextStyleSpec::Body(false), -510.0f);
-                    ry += 25.0f;
+                    text_->DrawTextStyled(rightLines[i], 1200.0f, ry, 20.5, col, 556.0,
+                                          outlinedBody, -510.0f);
+                    ry += 28.0f;
                 }
                 text_->DrawTextStyled("左键点击或按空格键继续……", 960.0f, 990.0f, 24.0, 0xFFFFFFFFu,
-                                      520.0, TextStyleSpec::Body(true), -512.0f, true, true);
+                                      520.0, TextStyleSpec::Button(true), -512.0f, true, true);
             }
         } else {
             // First stage: 21-frame win/lose banner held on frame 20 at scale 1.8.

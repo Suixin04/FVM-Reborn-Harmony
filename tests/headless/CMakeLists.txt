@@ -36,6 +36,7 @@ add_executable(fvm_headless_tests
     "${FVM_CPP_ROOT}/game/map_objects/MapHazardSystem.cpp"
     "${FVM_CPP_ROOT}/game/systems/ProgressionSystem.cpp"
     "${FVM_CPP_ROOT}/game/systems/BattlePlayerSystem.cpp"
+    "${FVM_CPP_ROOT}/game/systems/SpriteAnimSystem.cpp"
     "${FVM_CPP_ROOT}/game/rooms/TownPanelsUI.cpp"
     "${FVM_CPP_ROOT}/game/rooms/FvmGameApp.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_battle_core.cpp"

@@ -2,6 +2,7 @@
 #include "game/core/BattleEventBus.h"
 #include "game/core/BattleWorld.h"
 #include "game/core/BehaviorRegistry.h"
+#include "game/systems/SpriteAnimSystem.h"
 
 #include <algorithm>
 #include <array>
@@ -17,7 +18,36 @@
 
 namespace fvm {
 
+namespace SpriteAnimSystem {
+std::string GetBattlePrevPlacedCardId(const BattleWorld& world);
+} // namespace SpriteAnimSystem
+
 namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kDegToRad = kPi / 180.0f;
+
+bool StepCardStatusAndCheckCanAct(CardBase& c, BattleWorld& world) {
+    const int savedOrigin = c.originCycle;
+    const int savedCycle = c.cycle;
+    const int savedAtkTimer = c.attackTimer;
+    const CardState savedState = c.state;
+    c.originCycle = 0;
+    c.CardBase::OnStep(world);
+    c.originCycle = savedOrigin;
+    if (!c.alive) {
+        c.cycle = savedCycle;
+        return false;
+    }
+    if (c.state != CardState::Sleep && c.state != CardState::Awake &&
+        savedState != CardState::Sleep && savedState != CardState::Awake) {
+        c.state = savedState;
+    }
+    c.cycle = c.isSlowdown ? (savedOrigin * 2) : savedOrigin;
+    c.attackTimer = savedAtkTimer;
+    return !c.isFrozen && !c.isMedusaStatue &&
+           c.state != CardState::Sleep && c.state != CardState::Awake;
+}
 
 // ---------------------------------------------------------------------------
 // Shared helpers & zero-RTTI bullet spawn handoff
@@ -125,8 +155,9 @@ bool BombHitEnemy(BattleWorld& world, EnemyBase& e, float dmg,
         return true;
     }
     if (ashVfx != nullptr && ashVfx[0] != '\0') {
-        BattleEventBus::Instance().EmitVfx(ashVfx, e.x, e.y - 12.0f, 1.6f, 24);
+        BattleEventBus::Instance().EmitVfx(ashVfx, e.x, e.y + 14.0f, 1.6f, 90);
     }
+    SpriteAnimSystem::NotifyEnemyAshKilled(e.id);
     e.hp = 0.0f;
     if (dropFlameValue > 0) {
         world.SpawnFlame(e.x, e.y - 30.0f, e.y + 10.0f, dropFlameValue);
@@ -134,8 +165,172 @@ bool BombHitEnemy(BattleWorld& world, EnemyBase& e, float dmg,
     return false;
 }
 
-bool IsCurryUnhittable(const EnemyBase& e) {
-    return e.feature == TargetFeature::Underground || e.state == EnemyState::Dig;
+bool IsStealthedGhost(const BattleWorld& world, const EnemyBase& e) {
+    if (e.enemyId != "ghost_mouse") {
+        return false;
+    }
+    const GridCoord eg = world.WorldToGrid(e.x, e.y);
+    const int er = eg.valid ? eg.row : e.gridRow;
+    const int ec = eg.valid ? eg.col : e.gridCol;
+    int minDis = 10;
+    for (const auto& up : world.GetCards()) {
+        const CardBase* c = up.get();
+        if (!c || !c->alive || c->hp <= 0.0f) {
+            continue;
+        }
+        const int dis = std::abs(c->gridRow - er) + std::abs(c->gridCol - ec);
+        if (c->cardId == "oil_lamp") {
+            minDis = std::min(minDis, (c->shape >= 1) ? 0 : dis);
+        } else if (c->cardId == "brazier" || c->cardId == "brazier_taurus") {
+            if (dis == 0) {
+                minDis = std::min(minDis, 1);
+            } else if (dis == 1) {
+                minDis = std::min(minDis, 4);
+            }
+        }
+    }
+    return minDis > 2;
+}
+
+bool IsSubmergedDiver(const BattleWorld& world, const EnemyBase& e) {
+    if (e.feature == TargetFeature::Underwater) {
+        return true;
+    }
+    if ((e.enemyId == "diver_mouse" && e.spriteName == "spr_diver_mouse") ||
+        e.enemyId == "undersea_diver_mouse") {
+        const GridCoord gc = world.WorldToGrid(e.x, e.y);
+        const GridCell* cell = world.GetCell(gc.col, gc.row);
+        return cell != nullptr && cell->terrain == TerrainType::Water &&
+               e.state != EnemyState::Attack && !e.isFrozen && !e.isStun;
+    }
+    return false;
+}
+
+bool IsSlowdownImmuneEnemy(const EnemyBase& e) {
+    const std::string& id = e.enemyId;
+    return id == "garbage_track_mouse" ||
+           id == "snail_mouse" ||
+           id == "suv_mouse" ||
+           id == "trojan_horse" ||
+           id == "aircraft_carrier" ||
+           id == "undersea_submarine" ||
+           id == "undersea_submarine_1" ||
+           id == "undersea_submarine_2" ||
+           id == "dragon_boat_mouse" ||
+           id == "flagship_mouse" ||
+           id == "rowboat_mouse" ||
+           id == "electric_jellyfish_bullet" ||
+           id == "jellyfish_bullet" ||
+           id == "irritable_jack_fire_mouse" ||
+           id == "mermaid_mary_wave" ||
+           id == "mermaid_wave" ||
+           id == "pharaoh_scarab" ||
+           id == "war_god_duck" ||
+           id == "war_god_soldier" ||
+           id == "war_god_wood" ||
+           id == "xiaoming_text" ||
+           id == "angelababy_diamond" ||
+           id == "barrier" ||
+           id == "pharaoh_coffin" ||
+           id == "snow_giant_mouse_grave" ||
+           id == "ice_giant_mouse_ice_spike" ||
+           id == "ice_giant_mouse_ice_barrier" ||
+           id == "beverage_skill_1_bullet" ||
+           id == "pete_spike" ||
+           id == "hot_vajra_spike";
+}
+
+bool IsFreezeStunImmuneEnemy(const EnemyBase& e) {
+    if (e.isBoss || IsSlowdownImmuneEnemy(e)) {
+        return true;
+    }
+    const std::string& id = e.enemyId;
+    return id == "baron_bats" ||
+           id == "captain_rainbow" ||
+           id == "iron_man" ||
+           id == "ice_residue_ball" ||
+           id == "messenger_mace" ||
+           id == "messenger_poop" ||
+           id == "pete_claw" ||
+           id == "travel_record_moon" ||
+           id == "snowball_mouse_ball" ||
+           id == "irritable_jack_rock";
+}
+
+bool IsDodgingDancer(const EnemyBase& e) {
+    if (e.enemyId != "non_mainstream_mouse" && e.enemyId != "little_monster_mouse") {
+        return false;
+    }
+    if (e.isFrozen || e.isStun || e.isScare || e.state == EnemyState::Attack) {
+        return false;
+    }
+    return e.state == EnemyState::Acting || e.spriteName.find("_dance_") != std::string::npos;
+}
+
+bool CanHitNormal(const BattleWorld& world, const EnemyBase& e, bool allowPierceDancer = true) {
+    if (e.feature == TargetFeature::Air ||
+        e.feature == TargetFeature::Underground ||
+        e.state == EnemyState::Dig) {
+        return false;
+    }
+    if (IsSubmergedDiver(world, e) || IsStealthedGhost(world, e)) {
+        return false;
+    }
+    if (!allowPierceDancer && IsDodgingDancer(e)) {
+        return false;
+    }
+    return true;
+}
+
+bool CanHitThrow(const BattleWorld& world, const EnemyBase& e) {
+    if (e.feature == TargetFeature::Air ||
+        e.feature == TargetFeature::Underground ||
+        e.state == EnemyState::Dig) {
+        return false;
+    }
+    if (IsStealthedGhost(world, e)) {
+        return false;
+    }
+    return true;
+}
+
+bool CanHitAirAndGround(const BattleWorld& world, const EnemyBase& e) {
+    if (e.feature == TargetFeature::Underground || e.state == EnemyState::Dig) {
+        return false;
+    }
+    if (IsSubmergedDiver(world, e) || IsStealthedGhost(world, e)) {
+        return false;
+    }
+    return true;
+}
+
+EnemyBase* FindNearestRowTarget(BattleWorld& world, int row, float minX, float maxDist,
+                                bool throwMode) {
+    EnemyBase* best = nullptr;
+    for (const auto& up : world.GetEnemies()) {
+        EnemyBase* e = up.get();
+        if (!e || !e->alive || e->hp <= 0.0f || e->gridRow != row) {
+            continue;
+        }
+        const float dx = e->x - minX;
+        if (dx < 0.0f || dx > maxDist) {
+            continue;
+        }
+        if (throwMode ? !CanHitThrow(world, *e) : !CanHitNormal(world, *e)) {
+            continue;
+        }
+        if (best == nullptr || e->x < best->x) {
+            best = e;
+        }
+    }
+    return best;
+}
+
+// Upstream v3.2.0 fix: curry_lobster_cannon cannot target or damage underground or stealthed enemies.
+bool IsCurryUnhittable(const BattleWorld& world, const EnemyBase& e) {
+    return e.feature == TargetFeature::Underground ||
+           e.state == EnemyState::Dig ||
+           IsStealthedGhost(world, e);
 }
 
 bool HasSodaBubbleOrWater(BattleWorld& world, int col, int row) {
@@ -178,7 +373,8 @@ void ApplyBrazierAndBounce(BattleWorld& world, BulletBase& b, bool anyRowBrazier
             if (!c || !c->alive || (c->cardId != "brazier" && c->cardId != "brazier_taurus")) continue;
             if (!anyRowBrazier && c->gridRow != b.row) continue;
             if (b.brazierVisited.count(c->id) > 0) continue;
-            if (std::fabs(c->x - b.x) <= 44.0f && std::fabs(c->y - b.y) <= 56.0f) {
+            const bool yMatch = !anyRowBrazier || (std::fabs((c->y - 36.0f) - b.y) <= 62.0f);
+            if (std::fabs(c->x - b.x) <= 44.0f && yMatch) {
                 b.brazierVisited.insert(c->id);
                 ++b.burnt;
                 if (b.maxBurn >= 2 && b.burnt == 1) {
@@ -200,7 +396,8 @@ void ApplyBrazierAndBounce(BattleWorld& world, BulletBase& b, bool anyRowBrazier
             const CardBase* c = up.get();
             if (!c || !c->alive || c->cardId != "cherry_pudding") continue;
             if (!anyRowBounce && c->gridRow != b.row) continue;
-            if (std::fabs(c->x - b.x) <= 48.0f && std::fabs(c->y - b.y) <= 56.0f &&
+            const bool yMatch = !anyRowBounce || (std::fabs((c->y - 36.0f) - b.y) <= 62.0f);
+            if (std::fabs(c->x - b.x) <= 48.0f && yMatch &&
                 (b.vx < 0.0f || std::fabs(b.vy) > 0.1f)) {
                 b.bounced = true;
                 b.vx = -b.vx;
@@ -257,6 +454,9 @@ public:
         } else {
             spriteName = "spr_odenpot_bullet";
         }
+        if (mode_ == Mode::Vert4 && shape_ < 2) {
+            SpriteAnimSystem::SetBulletVisualTransform(id, -kPi * 0.5f, 1.0f, 1.0f);
+        }
     }
 
     void OnStep(BattleWorld& world) override {
@@ -267,14 +467,16 @@ public:
             for (const auto& up : world.GetEnemies()) {
                 EnemyBase* e = up.get();
                 if (!e || !e->alive || e->hp <= 0.0f) continue;
+                if (!CanHitNormal(world, *e)) continue;
                 bool inArea = false;
                 if (mode_ == Mode::Horiz4) {
                     const float dx = e->x - x;
-                    inArea = (e->gridRow == row && dx >= -55.0f && dx <= 4.5f * kGridCellSizeX);
+                    inArea = (e->gridRow == row && dx >= -40.0f && dx <= 4.5f * kGridCellSizeX);
                 } else if (mode_ == Mode::Vert4) {
-                    inArea = (std::abs(e->gridRow - row) <= 4 && std::fabs(e->x - x) <= 105.0f);
+                    inArea = (std::abs(e->gridRow - row) <= 4 && std::fabs(e->x - x) <= 100.0f);
                 } else {
-                    inArea = (e->gridRow == row || std::fabs(e->x - x) <= 115.0f);
+                    inArea = (std::fabs(e->x - x) <= 100.0f ||
+                              (e->gridRow == row && std::fabs(e->x - x) <= 10.0f * kGridCellSizeX));
                 }
                 if (inArea) {
                     e->OnTakeDamage(world, damage, DamageType::Pierce);
@@ -327,13 +529,28 @@ public:
         if (world.IsPaused() || !alive) return;
         ++timer;
         if (timer <= maxFrames_ && (timer % 3 == 0)) {
+            const bool hitAll = isLantern_ || (shape_ >= 1);
             for (const auto& up : world.GetEnemies()) {
                 EnemyBase* e = up.get();
                 if (!e || !e->alive || e->hp <= 0.0f) continue;
-                if (!includeAir_ && e->feature == TargetFeature::Air) continue;
-                if (std::abs(e->gridRow - centerRow_) <= radiusCells_ &&
-                    std::abs(e->gridCol - centerCol_) <= radiusCells_) {
-                    e->OnTakeDamage(world, damage, DamageType::Fire);
+                if (!hitAll) {
+                    if (e->feature == TargetFeature::Air || IsStealthedGhost(world, *e)) {
+                        continue;
+                    }
+                }
+                const GridCoord eg = world.WorldToGrid(e->x, e->y);
+                const int er = eg.valid ? eg.row : e->gridRow;
+                const int ec = eg.valid ? eg.col : e->gridCol;
+                if (std::abs(er - centerRow_) <= radiusCells_ &&
+                    std::abs(ec - centerCol_) <= radiusCells_) {
+                    if (!e->isBoss && !e->ashProof && e->hp <= damage) {
+                        BattleEventBus::Instance().EmitVfx(
+                            "spr_mouse_ash_death", e->x, e->y + 14.0f, 1.6f, 90);
+                        SpriteAnimSystem::NotifyEnemyAshKilled(e->id);
+                        e->hp = 0.0f;
+                    } else {
+                        e->OnTakeDamage(world, damage, DamageType::Fire);
+                    }
                 }
             }
         }
@@ -376,10 +593,14 @@ public:
             for (const auto& up : world.GetEnemies()) {
                 EnemyBase* e = up.get();
                 if (!e || !e->alive || e->hp <= 0.0f) continue;
-                if (std::abs(e->gridRow - centerRow_) <= radiusCells_ &&
-                    std::abs(e->gridCol - centerCol_) <= radiusCells_) {
+                if (!CanHitThrow(world, *e)) continue;
+                const GridCoord eg = world.WorldToGrid(e->x, e->y);
+                const int er = eg.valid ? eg.row : e->gridRow;
+                const int ec = eg.valid ? eg.col : e->gridCol;
+                if (std::abs(er - centerRow_) <= radiusCells_ &&
+                    std::abs(ec - centerCol_) <= radiusCells_) {
                     e->OnTakeDamage(world, damage, DamageType::Pierce);
-                    if (shape_ >= 1) {
+                    if (shape_ >= 1 && !IsSlowdownImmuneEnemy(*e)) {
                         e->iceTimer = std::max(e->iceTimer, 240);
                         e->isSlowdown = true;
                     }
@@ -427,12 +648,7 @@ public:
             if (std::fabs(e->x - x) <= 58.0f) {
                 hitIds_.insert(e->id);
                 const float dmg = damage > 0.0f ? damage : 900.0f;
-                if (e->ashProof) {
-                    e->OnTakeDamage(world, dmg, DamageType::TrueDamage);
-                } else {
-                    e->OnTakeDamage(world, std::max(dmg, e->hp + e->helmetHp + e->shieldHp),
-                                    DamageType::Ash);
-                }
+                BombHitEnemy(world, *e, dmg);
                 BattleEventBus::Instance().EmitSfx("snd_hit3", 0.60f);
             }
         }
@@ -455,6 +671,7 @@ public:
     KingBunBullet(bool isIce, bool vertical) : isIce_(isIce), vertical_(vertical) {}
 
     void OnCreate(BattleWorld& world) override {
+        collidesEnemy = false;
         collidesBrazier = true;
         collidesBounce = true;
         if (isIce_) {
@@ -470,25 +687,37 @@ public:
         }
         if (vertical_) {
             collidesEnemy = false;
+            collidesObstacle = false;
             vx = 0.0f;
             vy = g_pendingBullet.active ? g_pendingBullet.vy : 8.0f;
             moveSpeed = std::fabs(vy);
             col_ = world.WorldToGrid(x, y).col;
+            SpriteAnimSystem::SetBulletVisualTransform(
+                id, (vy > 0.0f) ? (kPi * 0.5f) : (-kPi * 0.5f), 1.0f, 1.0f);
         } else {
             collidesEnemy = true;
+            collidesObstacle = true;
             vx = g_pendingBullet.active ? g_pendingBullet.vx : 8.5f;
             vy = 0.0f;
             moveSpeed = std::fabs(vx);
+            SpriteAnimSystem::SetBulletVisualTransform(
+                id, (vx < 0.0f) ? kPi : 0.0f, 1.0f, 1.0f);
         }
     }
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused() || !alive) return;
-        ApplyBrazierAndBounce(world, *this, vertical_, vertical_);
         if (!vertical_) {
             BulletBase::OnStep(world);
+            if (alive) {
+                SpriteAnimSystem::SetBulletVisualTransform(
+                    id, (vx < 0.0f) ? kPi : 0.0f, 1.0f, 1.0f);
+            }
             return;
         }
+        ApplyBrazierAndBounce(world, *this, true, true);
+        SpriteAnimSystem::SetBulletVisualTransform(
+            id, (vy > 0.0f) ? (kPi * 0.5f) : (-kPi * 0.5f), 1.0f, 1.0f);
         ++timer;
         x += vx;
         y += vy;
@@ -496,8 +725,8 @@ public:
         for (const auto& up : world.GetEnemies()) {
             EnemyBase* e = up.get();
             if (!e || !e->alive || e->hp <= 0.0f) continue;
-            if (e->feature == TargetFeature::Air) continue;
-            if (std::fabs(e->x - x) <= 52.0f && std::fabs(e->y - y) <= 52.0f) {
+            if (!CanHitNormal(world, *e, false)) continue;
+            if (std::fabs(e->x - x) <= 52.0f && std::fabs((e->y - 40.0f) - y) <= 58.0f) {
                 best = e;
                 break;
             }
@@ -510,13 +739,20 @@ public:
     }
 
     void OnHitEnemy(BattleWorld& world, EnemyBase& enemy) override {
+        const bool iceHit = (damageType == DamageType::Ice);
         BulletBase::OnHitEnemy(world, enemy);
-        const char* vfx = (damageType == DamageType::Fire) ? "spr_fire_bullet_effect"
-                        : (damageType == DamageType::Ice)  ? "spr_icelongbao_bullet_effect"
-                                                           : "spr_xiaolongbao_bullet_effect";
-        BattleEventBus::Instance().EmitVfx(vfx, x, y, 1.5f, 16);
+        if (iceHit && IsSlowdownImmuneEnemy(enemy)) {
+            enemy.iceTimer = 0;
+            enemy.isSlowdown = false;
+        }
+        const bool fireHit = (damageType == DamageType::Fire);
+        const char* vfx = fireHit ? "spr_fire_bullet_effect"
+                        : (damageType == DamageType::Ice) ? "spr_icelongbao_bullet_effect"
+                                                          : "spr_xiaolongbao_bullet_effect";
+        BattleEventBus::Instance().EmitVfx(
+            vfx, x, y, 1.5f, fireHit ? 25 : (damageType == DamageType::Ice ? 20 : 12));
         BattleEventBus::Instance().EmitSfx(
-            damageType == DamageType::Fire ? "snd_fire_hit" : "snd_hit1", 0.55f);
+            fireHit ? "snd_fire_hit" : "snd_hit1", 0.55f);
     }
 
     bool IsOutOfBounds() const override {
@@ -542,24 +778,30 @@ public:
         spriteName = ShapeSuffixSprite("spr_tanghulu_bullet", sh, 2);
         vx = 10.0f;
         vy = -2.0f;
+        SpriteAnimSystem::SetBulletVisualTransform(id, 0.0f, 1.0f, 1.0f);
     }
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused() || !alive) return;
         ++timer;
+        // Upstream obj_tanghulu_bullet/Step_0.gml: image_angle = -timer * 6
+        SpriteAnimSystem::SetBulletVisualTransform(
+            id, 6.0f * static_cast<float>(timer) * kDegToRad, 1.0f, 1.0f);
 
-        // Acquire or upgrade to leftmost highest-HP airborne enemy
+        // Acquire or upgrade to leftmost highest-maxHp airborne enemy (skipping stealthed ghosts)
         EnemyBase* bestAir = nullptr;
         for (const auto& up : world.GetEnemies()) {
             EnemyBase* e = up.get();
             if (!e || !e->alive || e->hp <= 0.0f) continue;
-            if (e->feature != TargetFeature::Air) continue;
-            if (!bestAir || e->x < bestAir->x || (e->x == bestAir->x && e->hp > bestAir->hp)) {
+            if (e->feature != TargetFeature::Air || IsStealthedGhost(world, *e)) continue;
+            if (!bestAir || e->x < bestAir->x ||
+                (std::fabs(e->x - bestAir->x) < 1.0f && e->maxHp > bestAir->maxHp)) {
                 bestAir = e;
             }
         }
         EnemyBase* cur = world.FindEnemy(targetId_);
-        if (!cur || !cur->alive || cur->hp <= 0.0f || cur->feature != TargetFeature::Air) {
+        if (!cur || !cur->alive || cur->hp <= 0.0f ||
+            cur->feature != TargetFeature::Air || IsStealthedGhost(world, *cur)) {
             cur = bestAir;
         } else if (bestAir && bestAir->x + 20.0f < cur->x) {
             cur = bestAir;
@@ -568,11 +810,11 @@ public:
         if (cur) {
             targetId_ = cur->id;
             const float dx = cur->x - x;
-            const float dy = (cur->y - 25.0f) - y;
+            const float dy = (cur->y - 53.0f) - y;
             const float dist = std::sqrt(dx * dx + dy * dy);
             if (dist <= 48.0f) {
                 cur->OnTakeDamage(world, damage, DamageType::Pierce);
-                BattleEventBus::Instance().EmitVfx("spr_tanghulu_bullet_effect", x, y, 1.6f, 18);
+                BattleEventBus::Instance().EmitVfx("spr_tanghulu_bullet_effect", x, y, 1.6f, 28);
                 BattleEventBus::Instance().EmitSfx("snd_hit2", 0.65f);
                 alive = false;
                 return;
@@ -618,9 +860,17 @@ public:
                 EnemyBase* e = up.get();
                 if (!e || !e->alive || e->hp <= 0.0f) continue;
                 if (e->gridRow != row) continue;
+                if (!CanHitNormal(world, *e)) continue;
                 const float dx = e->x - x;
                 if (dx >= -25.0f && dx <= reachPx_) {
-                    e->OnTakeDamage(world, damage, DamageType::Pierce);
+                    if (!e->isBoss && !e->ashProof && e->hp <= damage) {
+                        BattleEventBus::Instance().EmitVfx(
+                            "spr_mouse_ash_death", e->x, e->y + 14.0f, 1.6f, 90);
+                        SpriteAnimSystem::NotifyEnemyAshKilled(e->id);
+                        e->hp = 0.0f;
+                    } else {
+                        e->OnTakeDamage(world, damage, DamageType::Pierce);
+                    }
                     hitAny = true;
                 }
             }
@@ -649,14 +899,18 @@ public:
         vx = 8.0f;
         vy = 0.0f;
         shape_ = g_pendingBullet.active ? g_pendingBullet.shape : 0;
-        startCol_ = g_pendingBullet.active ? g_pendingBullet.startCol : world.WorldToGrid(x, y).col;
+        const int initRow = (world.GetRows() > 0) ? std::clamp(row, 0, world.GetRows() - 1) : 0;
+        const float initLaneY = (world.GetRows() > 0) ? world.GridToWorld(0, initRow).y : y;
+        startCol_ = g_pendingBullet.active ? g_pendingBullet.startCol : world.WorldToGrid(x, initLaneY).col;
     }
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused() || !alive) return;
         ++timer;
         x += vx;
-        const int curCol = world.WorldToGrid(x, y).col;
+        const int clampedRow = (world.GetRows() > 0) ? std::clamp(row, 0, world.GetRows() - 1) : 0;
+        const float laneY = (world.GetRows() > 0) ? world.GridToWorld(0, clampedRow).y : y;
+        const int curCol = world.WorldToGrid(x, laneY).col;
         const int maxCols = (shape_ >= 1) ? 5 : 4;
         if (curCol >= startCol_ + maxCols) {
             disabled_ = true;
@@ -667,11 +921,19 @@ public:
                 EnemyBase* e = up.get();
                 if (!e || !e->alive || e->hp <= 0.0f) continue;
                 if (std::abs(e->gridRow - row) > 1) continue;
+                if (!CanHitNormal(world, *e)) continue;
                 if (hitIds_.count(e->id) > 0) continue;
                 if (std::fabs(e->x - x) <= 54.0f) {
                     hitIds_.insert(e->id);
                     const float dealt = (isEdgeRow && e->gridRow == row) ? (damage * 2.0f) : damage;
-                    e->OnTakeDamage(world, dealt, DamageType::Fire);
+                    if (!e->isBoss && !e->ashProof && e->hp <= dealt) {
+                        BattleEventBus::Instance().EmitVfx(
+                            "spr_mouse_ash_death", e->x, e->y + 14.0f, 1.6f, 90);
+                        SpriteAnimSystem::NotifyEnemyAshKilled(e->id);
+                        e->hp = 0.0f;
+                    } else {
+                        e->OnTakeDamage(world, dealt, DamageType::Fire);
+                    }
                     BattleEventBus::Instance().EmitSfx("snd_fire_hit", 0.55f);
                 }
             }
@@ -717,6 +979,7 @@ public:
             for (const auto& up : world.GetEnemies()) {
                 EnemyBase* e = up.get();
                 if (!e || !e->alive || e->hp <= 0.0f) continue;
+                if (!CanHitThrow(world, *e)) continue;
                 bool inZone = false;
                 if (shape_ < 1) {
                     inZone = (e->gridRow == row && std::fabs(e->x - x) <= 1.5f * kGridCellSizeX) ||
@@ -726,7 +989,14 @@ public:
                 }
                 if (inZone) {
                     const float dealt = (isEdgeRow && e->gridRow == row) ? (damage * 2.0f) : damage;
-                    e->OnTakeDamage(world, dealt, DamageType::Fire);
+                    if (!e->isBoss && !e->ashProof && e->hp <= dealt) {
+                        BattleEventBus::Instance().EmitVfx(
+                            "spr_mouse_ash_death", e->x, e->y + 14.0f, 1.6f, 90);
+                        SpriteAnimSystem::NotifyEnemyAshKilled(e->id);
+                        e->hp = 0.0f;
+                    } else {
+                        e->OnTakeDamage(world, dealt, DamageType::Fire);
+                    }
                     hitAny = true;
                 }
             }
@@ -758,17 +1028,20 @@ public:
             targetX_ = g_pendingBullet.targetX;
             targetRow_ = (g_pendingBullet.targetRow >= 0) ? g_pendingBullet.targetRow : row;
         } else {
-            EnemyBase* e = world.FindNearestEnemyInRow(row, x, 1100.0f, true);
+            EnemyBase* e = FindNearestRowTarget(world, row, x, 1100.0f, true);
             targetX_ = e ? e->x : (x + 360.0f);
             targetRow_ = row;
         }
         const float dist = std::max(80.0f, targetX_ - startX_);
         flightFrames_ = std::clamp(30.0f + (dist / 1000.0f) * 45.0f, 30.0f, 75.0f);
+        SpriteAnimSystem::SetBulletVisualTransform(id, 45.0f * kDegToRad, 1.0f, 1.0f);
     }
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused() || !alive) return;
         ++timer;
+        const float gmlAngle = -45.0f - 2.0f * static_cast<float>(timer);
+        SpriteAnimSystem::SetBulletVisualTransform(id, -gmlAngle * kDegToRad, 1.0f, 1.0f);
         const float t = static_cast<float>(timer) / flightFrames_;
         x = startX_ + (targetX_ - startX_) * t;
         const WorldPos destPos = world.GridToWorld(0, targetRow_);
@@ -781,12 +1054,13 @@ public:
         bool triggerSplash = (t >= 1.0f);
         float splashX = x;
         int splashRow = targetRow_;
-        if (!triggerSplash && t >= 0.35f) {
+        if (!triggerSplash && t >= 0.25f) {
             for (const auto& up : world.GetEnemies()) {
                 EnemyBase* e = up.get();
                 if (!e || !e->alive || e->hp <= 0.0f) continue;
+                if (!CanHitThrow(world, *e)) continue;
                 if (e->gridRow == targetRow_ && std::fabs(e->x - x) <= 44.0f &&
-                    std::fabs(e->y - y) <= 64.0f) {
+                    std::fabs((e->y - 40.0f) - y) <= 68.0f) {
                     triggerSplash = true;
                     splashX = e->x;
                     splashRow = e->gridRow;
@@ -837,12 +1111,14 @@ public:
         } else {
             spriteName = ShapeSuffixSprite("spr_coalstarfish_bullet", shape_, 2);
         }
+        UpdateFacingTransform();
     }
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused() || !alive) return;
         ++timer;
         ApplyBrazierAndBounce(world, *this, true, true);
+        UpdateFacingTransform();
         x += vx;
         y += vy;
 
@@ -850,9 +1126,9 @@ public:
         for (const auto& up : world.GetEnemies()) {
             EnemyBase* e = up.get();
             if (!e || !e->alive || e->hp <= 0.0f) continue;
-            if (e->feature == TargetFeature::Air) continue;
+            if (!CanHitNormal(world, *e, false)) continue;
             if (rowRestricted_ && e->gridRow != row) continue;
-            if (std::fabs(e->x - x) <= 46.0f && std::fabs(e->y - y) <= 54.0f) {
+            if (std::fabs(e->x - x) <= 46.0f && std::fabs((e->y - 40.0f) - y) <= 58.0f) {
                 if (!hit || e->x < hit->x) {
                     hit = e;
                 }
@@ -861,7 +1137,7 @@ public:
         if (hit) {
             hit->OnTakeDamage(world, damage, damageType);
             if (burnt > 0) {
-                BattleEventBus::Instance().EmitVfx("spr_fire_bullet_effect", x, y, 1.5f, 16);
+                BattleEventBus::Instance().EmitVfx("spr_fire_bullet_effect", x, y, 1.5f, 25);
                 BattleEventBus::Instance().EmitSfx("snd_fire_hit", 0.55f);
             } else {
                 if (isNutFrier_) {
@@ -884,6 +1160,14 @@ public:
     }
 
 private:
+    void UpdateFacingTransform() {
+        // spr_nut_frier_bullet faces right (+X); spr_coalstarfish_bullet faces left (-X)
+        // unless ignited into right-facing spr_fire_bullet.
+        const bool rightFacing = isNutFrier_ || (burnt > 0);
+        const float angle = rightFacing ? std::atan2(vy, vx) : (std::atan2(vy, vx) + kPi);
+        SpriteAnimSystem::SetBulletVisualTransform(id, angle, 1.0f, 1.0f);
+    }
+
     bool isNutFrier_ = false;
     int shape_ = 0;
     bool rowRestricted_ = false;
@@ -903,15 +1187,18 @@ public:
             RetargetBestCell(world);
         }
         ascending_ = true;
+        vy = -15.0f;
     }
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused() || !alive) return;
         ++timer;
         if (ascending_) {
+            vy = -15.0f;
             y -= 15.0f;
             if (y <= -140.0f) {
                 ascending_ = false;
+                vy = 15.0f;
                 if (!HasEnemyInTargetCell(world)) {
                     RetargetBestCell(world);
                 }
@@ -947,29 +1234,36 @@ public:
             for (const auto& up : world.GetEnemies()) {
                 EnemyBase* e = up.get();
                 if (!e || !e->alive || e->hp <= 0.0f) continue;
-                if (IsCurryUnhittable(*e)) continue;
+                if (IsCurryUnhittable(world, *e)) continue;
                 if (std::abs(e->gridRow - targetRow_) > 1) continue;
                 const float dx = e->x - x;
                 const float dy = e->y - dest.y;
                 if (std::sqrt(dx * dx + dy * dy) < 250.0f) {
-                    // Upstream curry shell: BOSS and enemies above the damage
-                    // threshold only take damage; weaker targets are ash-destroyed.
+                    if (IsCanMouseFamily(*e) && e->state != EnemyState::Acting &&
+                        e->state != EnemyState::Dead &&
+                        e->spriteName.find("_with_can") != std::string::npos) {
+                        e->OnTakeDamage(world, 0.0f, DamageType::Ash);
+                        continue;
+                    }
+                    // Upstream curry shell: BOSS, ashProof above threshold, and enemies above
+                    // the damage threshold only take damage; weaker targets are ash-destroyed.
                     if (e->isBoss || e->hp > damage) {
                         e->OnTakeDamage(world, damage, DamageType::Lobbed);
-                        if (shape_ >= 1 && e->alive && e->hp > 0.0f) {
+                        if (shape_ >= 1 && e->alive && e->hp > 0.0f && !IsSlowdownImmuneEnemy(*e)) {
                             e->iceTimer = std::max(e->iceTimer, 600);
                             e->isSlowdown = true;
                         }
                     } else {
                         BattleEventBus::Instance().EmitVfx(
-                            "spr_mouse_ash_death", e->x, e->y - 12.0f, 1.6f, 24);
+                            "spr_mouse_ash_death", e->x, e->y + 14.0f, 1.6f, 90);
+                        SpriteAnimSystem::NotifyEnemyAshKilled(e->id);
                         e->hp = 0.0f;
                     }
                 }
             }
             BattleEventBus::Instance().EmitVfx(
                 ShapeSuffixSprite("spr_curry_lobster_cannon_bullet_effect", shape_, 2),
-                x + 15.0f, dest.y - 15.0f, 1.8f, 26);
+                x + 15.0f, dest.y - 15.0f, 1.8f, 28);
             BattleEventBus::Instance().EmitSfx("snd_lobster_cannon", 0.85f);
             alive = false;
         }
@@ -981,7 +1275,7 @@ private:
     bool HasEnemyInTargetCell(BattleWorld& world) const {
         for (const auto& up : world.GetEnemies()) {
             const EnemyBase* e = up.get();
-            if (e && e->alive && e->hp > 0.0f && !IsCurryUnhittable(*e) &&
+            if (e && e->alive && e->hp > 0.0f && !IsCurryUnhittable(world, *e) &&
                 e->gridRow == targetRow_ && e->gridCol == targetCol_) {
                 return true;
             }
@@ -994,7 +1288,7 @@ private:
         for (const auto& up : world.GetEnemies()) {
             const EnemyBase* e = up.get();
             if (!e || !e->alive || e->hp <= 0.0f) continue;
-            if (IsCurryUnhittable(*e)) continue;
+            if (IsCurryUnhittable(world, *e)) continue;
             if (!best || e->maxHp > best->maxHp ||
                 (e->maxHp == best->maxHp && e->x < best->x)) {
                 best = e;
@@ -1036,24 +1330,30 @@ public:
         row = std::clamp(targetRow_, 0, std::max(0, world.GetRows() - 1));
 
         EnemyBase* target = world.FindEnemy(targetId_);
+        if (target && !CanHitThrow(world, *target)) {
+            target = nullptr;
+        }
         if (!target) {
-            target = world.FindNearestEnemyInRow(row, x - 20.0f, 1200.0f, true);
+            target = FindNearestRowTarget(world, row, x - 20.0f, 1200.0f, true);
         }
         targetX_ = (g_pendingBullet.active && g_pendingBullet.targetX > x)
                        ? g_pendingBullet.targetX
                        : (target ? target->x : (x + 420.0f));
         const float dist = std::max(90.0f, targetX_ - startX_);
         flightFrames_ = std::clamp(30.0f + (dist / 1000.0f) * 45.0f, 28.0f, 75.0f);
+        SpriteAnimSystem::SetBulletVisualTransform(id, 45.0f * kDegToRad, 1.0f, 1.0f);
     }
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused() || !alive) return;
         ApplyFruitTartBonusIfEligible(world, *this);
         ++timer;
+        const float gmlAngle = -45.0f - 5.0f * static_cast<float>(timer);
+        SpriteAnimSystem::SetBulletVisualTransform(id, -gmlAngle * kDegToRad, 1.0f, 1.0f);
 
-        // Track live enemy horizontally if still alive
+        // Track live enemy horizontally if still alive and targetable
         if (EnemyBase* live = world.FindEnemy(targetId_)) {
-            if (live->alive && live->hp > 0.0f) {
+            if (live->alive && live->hp > 0.0f && CanHitThrow(world, *live)) {
                 targetX_ = std::max(startX_ + 20.0f, live->x);
                 row = std::clamp(live->gridRow, 0, std::max(0, world.GetRows() - 1));
             }
@@ -1062,19 +1362,19 @@ public:
         const float t = static_cast<float>(timer) / flightFrames_;
         x = startX_ + (targetX_ - startX_) * t;
         const WorldPos rowPos = world.GridToWorld(0, row);
-        const float linearY = startY_ + (rowPos.y - startY_) * std::min(t, 1.0f);
+        const float impactBaseY = rowPos.y - 45.0f;
+        const float linearY = startY_ + (impactBaseY - startY_) * std::min(t, 1.0f);
         const float arc = 4.0f * 120.0f * std::min(t, 1.0f) * (1.0f - std::min(t, 1.0f));
         y = linearY - arc;
 
         EnemyBase* directHit = nullptr;
-        if (t >= 0.45f) {
-            for (const auto& up : world.GetEnemies()) {
-                EnemyBase* e = up.get();
-                if (!e || !e->alive || e->hp <= 0.0f) continue;
-                if (e->gridRow != row) continue;
-                if (std::fabs(e->x - x) <= 46.0f) {
+        for (const auto& up : world.GetEnemies()) {
+            EnemyBase* e = up.get();
+            if (!e || !e->alive || e->hp <= 0.0f) continue;
+            if (e->gridRow != row || !CanHitThrow(world, *e)) continue;
+            if (std::fabs(e->x - x) <= 46.0f) {
+                if (!directHit || e->x < directHit->x) {
                     directHit = e;
-                    break;
                 }
             }
         }
@@ -1093,7 +1393,7 @@ public:
             for (const auto& up : world.GetEnemies()) {
                 EnemyBase* e = up.get();
                 if (!e || !e->alive || e->hp <= 0.0f || e->id == directId) continue;
-                if (std::abs(e->gridRow - row) > 1) continue;
+                if (std::abs(e->gridRow - row) > 1 || !CanHitThrow(world, *e)) continue;
                 const float dx = e->x - impactX;
                 const float dy = e->y - impactY;
                 if (std::sqrt(dx * dx + dy * dy) < 200.0f) {
@@ -1103,7 +1403,7 @@ public:
             BattleEventBus::Instance().EmitVfx(
                 isLizard_ ? "spr_roast_lizard_pult_bullet_effect"
                           : "spr_sugar_ball_pult_bullet_effect",
-                impactX, impactY, 1.6f, 18);
+                impactX, impactY, 1.6f, isLizard_ ? 20 : 24);
             BattleEventBus::Instance().EmitSfx("snd_egg_bullet", 0.65f);
             alive = false;
         }
@@ -1120,11 +1420,12 @@ private:
     float flightFrames_ = 45.0f;
 };
 
-// 13. Pizza Oven Rearmost-Enemy Hovering Buzzsaw Bullet
+// 13. Pizza Oven Column-9 Hovering Buzzsaw Bullet (15x flight charge >200px from target_x, zero hit SFX)
 class PizzaBuzzsawBullet : public BulletBase {
 public:
     void OnCreate(BattleWorld& world) override {
         collidesEnemy = false;
+        usesAtkBonus = false;
         targetType = TargetFeature::Air;
         damageType = DamageType::Pierce;
         moveSpeed = 8.0f;
@@ -1133,24 +1434,22 @@ public:
         const int sh = g_pendingBullet.active ? g_pendingBullet.shape : 0;
         spriteName = ShapeSuffixSprite("spr_pizza_oven_bullet", sh, 2);
         targetId_ = g_pendingBullet.active ? g_pendingBullet.targetEnemyId : kInvalidEntityId;
+        const int col9 = std::min(8, std::max(0, world.GetCols() - 1));
         targetX_ = (g_pendingBullet.active && g_pendingBullet.targetX > 0.0f)
                        ? g_pendingBullet.targetX
-                       : (world.GridToWorld(std::max(0, world.GetCols() - 1), row).x + 60.0f);
+                       : (world.GridToWorld(col9, row).x + 60.0f);
     }
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused() || !alive) return;
         if (!hovering_) {
             x += moveSpeed;
+            // Upstream obj_pizzaoven_bullet/Step_0.gml: >200px before target_x, deal 15x atk once per enemy (silent).
             if (targetX_ - x > 200.0f) {
                 for (const auto& up : world.GetEnemies()) {
                     EnemyBase* e = up.get();
                     if (!e || !e->alive || e->hp <= 0.0f) continue;
-                    if (e->gridRow != row) continue;
-                    if (e->feature == TargetFeature::Underground ||
-                        e->state == EnemyState::Dig) {
-                        continue;
-                    }
+                    if (e->gridRow != row || !CanHitAirAndGround(world, *e)) continue;
                     if (chargeHitIds_.count(e->id) != 0) continue;
                     if (std::fabs(e->x - x) <= 56.0f) {
                         chargeHitIds_.insert(e->id);
@@ -1163,27 +1462,21 @@ public:
                 timer = 0;
             }
         } else {
-            EnemyBase* tracked = world.FindEnemy(targetId_);
-            if (!tracked || !tracked->alive || tracked->hp <= 0.0f) {
-                // Re-lock onto current rearmost enemy in row
-                tracked = nullptr;
-                for (const auto& up : world.GetEnemies()) {
-                    EnemyBase* e = up.get();
-                    if (!e || !e->alive || e->hp <= 0.0f || e->gridRow != row) continue;
-                    if (!tracked || e->x > tracked->x) {
-                        tracked = e;
+            if (targetId_ != kInvalidEntityId) {
+                if (EnemyBase* tracked = world.FindEnemy(targetId_)) {
+                    if (tracked->alive && tracked->hp > 0.0f &&
+                        CanHitAirAndGround(world, *tracked) && x > tracked->x) {
+                        x -= 8.0f;
                     }
                 }
-                if (tracked) targetId_ = tracked->id;
-            }
-            if (tracked && x > tracked->x) {
-                x -= 8.0f;
             }
             ++timer;
+            // Silent 0.2s (12-frame) buzzsaw ticks for 3s (180 frames); zero hit SFX per v2.4.1.
             if (timer <= 180 && (timer % 12 == 1)) {
                 for (const auto& up : world.GetEnemies()) {
                     EnemyBase* e = up.get();
                     if (!e || !e->alive || e->hp <= 0.0f || e->gridRow != row) continue;
+                    if (!CanHitAirAndGround(world, *e)) continue;
                     if (std::fabs(e->x - x) <= 56.0f) {
                         e->OnTakeDamage(world, damage, DamageType::Pierce);
                     }
@@ -1210,6 +1503,7 @@ class CactusSpineBullet : public BulletBase {
 public:
     void OnCreate(BattleWorld& /*world*/) override {
         collidesEnemy = true;
+        collidesObstacle = true;
         collidesBrazier = true;
         collidesBounce = true;
         damageType = DamageType::Normal;
@@ -1221,21 +1515,23 @@ public:
         targetRow_ = (g_pendingBullet.active && g_pendingBullet.targetRow >= 0)
                          ? g_pendingBullet.targetRow
                          : row;
+        SpriteAnimSystem::SetBulletVisualTransform(
+            id, (vx < 0.0f) ? kPi : 0.0f, 1.0f, 1.0f);
     }
 
     void OnUpdateMovement(BattleWorld& world) override {
-        x += vx;
         const int clampedRow = std::clamp(targetRow_, 0, std::max(0, world.GetRows() - 1));
-        const float destY = world.GridToWorld(0, clampedRow).y - 12.0f;
-        y += (destY - y) * 0.18f;
+        const float destY = world.GridToWorld(0, clampedRow).y - 53.0f;
+        const float dy = (destY - y) * 0.18f;
+        x += vx;
+        y += dy;
         if (std::fabs(y - destY) < 30.0f) {
             row = clampedRow;
         }
+        SpriteAnimSystem::SetBulletVisualTransform(id, std::atan2(dy, vx), 1.0f, 1.0f);
     }
 
     void OnStep(BattleWorld& world) override {
-        if (world.IsPaused() || !alive) return;
-        ApplyBrazierAndBounce(world, *this, false, false);
         BulletBase::OnStep(world);
     }
 
@@ -1243,7 +1539,7 @@ public:
         BulletBase::OnHitEnemy(world, enemy);
         BattleEventBus::Instance().EmitVfx(
             burnt > 0 ? "spr_fire_bullet_effect" : "spr_cactus_sashimi_bullet_effect",
-            x, y, 1.5f, 16);
+            x, y, 1.5f, burnt > 0 ? 25 : 16);
         BattleEventBus::Instance().EmitSfx(
             damageType == DamageType::Fire ? "snd_fire_hit" : "snd_hit1", 0.55f);
     }
@@ -1261,70 +1557,125 @@ class OdenPotCard : public CardBase {
 public:
     void OnCreate(BattleWorld& world) override {
         CardBase::OnCreate(world);
+        if (world.GetTimeFeature() == LevelTimeFeature::Daytime &&
+            awakeBuffTimer <= 0 && shape < 1) {
+            state = CardState::Sleep;
+        }
         UpdateVisual();
     }
 
     void OnStep(BattleWorld& world) override {
+        if (world.IsPaused()) return;
+        const bool canAct = StepCardStatusAndCheckCanAct(*this, world);
+        if (!alive) return;
         UpdateVisual();
-        CardBase::OnStep(world);
+        if (!canAct) {
+            if (state == CardState::Sleep || state == CardState::Awake) {
+                attackTimer = 0;
+                sprayed_ = false;
+            }
+            return;
+        }
+        if (!HasTargetInCross(world)) {
+            attackTimer = 0;
+            sprayed_ = false;
+            state = CardState::Idle;
+            return;
+        }
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 12 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 120);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            sprayed_ = false;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if (!sprayed_ && attackTimer >= curCycle - 9 * effFlash) {
+                sprayed_ = true;
+                OnAttack(world);
+            }
+        } else {
+            if (!sprayed_) {
+                OnAttack(world);
+            }
+            attackTimer = 0;
+            sprayed_ = false;
+            state = CardState::Idle;
+        }
     }
 
     void OnAttack(BattleWorld& world) override {
-        bool hasTarget = false;
-        for (const auto& up : world.GetEnemies()) {
-            const EnemyBase* e = up.get();
-            if (!e || !e->alive || e->hp <= 0.0f) continue;
-            if (shape < 2) {
-                const float dx = e->x - x;
-                if ((e->gridRow == gridRow && dx >= -30.0f && dx <= 4.5f * kGridCellSizeX) ||
-                    (std::abs(e->gridRow - gridRow) <= 4 && std::fabs(dx) <= 105.0f)) {
-                    hasTarget = true;
-                    break;
-                }
-            } else {
-                if (e->gridRow == gridRow || std::fabs(e->x - x) <= 100.0f) {
-                    hasTarget = true;
-                    break;
-                }
-            }
-        }
-        if (!hasTarget) return;
+        if (!HasTargetInCross(world)) return;
 
         PendingBulletInit cfg{};
         cfg.shape = shape;
         cfg.startCol = gridCol;
+        const float dmg = (atk > 0.0f) ? atk : 25.0f;
         if (shape < 2) {
+            // Upstream obj_oden_pot/Other_11.gml: horiz (x + 50, drawY - 75), vert (x, drawY - 75).
             SpawnConfiguredBullet(world, "p4b_bullet_oden_horiz",
-                                  x + 40.0f, y - 16.0f, gridRow, atk, DamageType::Pierce, cfg);
+                                  x + 50.0f, y - 53.0f, gridRow, dmg, DamageType::Pierce, cfg);
             SpawnConfiguredBullet(world, "p4b_bullet_oden_vert",
-                                  x, y - 16.0f, gridRow, atk, DamageType::Pierce, cfg);
+                                  x, y - 53.0f, gridRow, dmg, DamageType::Pierce, cfg);
         } else {
-            // Shape 2 settles its cross-shaped AoE immediately in OnAttack;
-            // the cross bullet is kept for the visual only.
+            // Shape 2 settles its cross-shaped AoE (vertical 100px band + horizontal +-10 cols) immediately.
+            bool hitAny = false;
             for (const auto& up : world.GetEnemies()) {
                 EnemyBase* e = up.get();
                 if (!e || !e->alive || e->hp <= 0.0f) continue;
+                if (!CanHitNormal(world, *e)) continue;
                 const bool inCross =
                     std::fabs(e->x - x) <= 100.0f ||
                     (e->gridRow == gridRow && std::fabs(e->x - x) <= 10.0f * kGridCellSizeX);
                 if (inCross) {
-                    e->OnTakeDamage(world, atk, DamageType::Pierce);
+                    e->OnTakeDamage(world, dmg, DamageType::Pierce);
+                    hitAny = true;
                 }
             }
+            if (hitAny) {
+                BattleEventBus::Instance().EmitSfx("snd_hit3", 0.50f);
+            }
             SpawnConfiguredBullet(world, "p4b_bullet_oden_cross",
-                                  x, y - 16.0f, gridRow, atk, DamageType::Pierce, cfg);
+                                  x, y - 23.0f, gridRow, dmg, DamageType::Pierce, cfg);
         }
         BattleEventBus::Instance().EmitSfx("snd_coffee_pot_attack", 0.65f);
     }
 
 private:
+    bool HasTargetInCross(BattleWorld& world) const {
+        for (const auto& up : world.GetEnemies()) {
+            const EnemyBase* e = up.get();
+            if (!e || !e->alive || e->hp <= 0.0f) continue;
+            if (!CanHitNormal(world, *e)) continue;
+            if (shape < 2) {
+                const float dx = e->x - x;
+                if ((e->gridRow == gridRow && dx >= -30.0f && dx <= 4.5f * kGridCellSizeX) ||
+                    (std::abs(e->gridRow - gridRow) <= 4 && std::fabs(dx) <= 100.0f)) {
+                    return true;
+                }
+            } else {
+                const bool inCross =
+                    std::fabs(e->x - x) <= 100.0f ||
+                    (e->gridRow == gridRow && std::fabs(e->x - x) <= 10.0f * kGridCellSizeX);
+                if (inCross) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     void UpdateVisual() {
-        if (state == CardState::Sleep && shape < 1) {
+        if (state == CardState::Sleep || state == CardState::Awake) {
             spriteName = "spr_oden_pot_sleep";
         } else {
             spriteName = ShapeSuffixSprite("spr_oden_pot", shape, 2);
         }
     }
+
+    bool sprayed_ = false;
 };
 
 // 2. cotton_candy (棉花糖 / 草莓棉花糖 / 彩虹棉花糖)
@@ -1344,6 +1695,11 @@ public:
         spriteName = TieredDamageSprite("spr_cotton_candy", shape, 2, hp, maxHp);
     }
 
+    void OnDamaged(BattleWorld& world, float damage) override {
+        CardBase::OnDamaged(world, damage);
+        spriteName = TieredDamageSprite("spr_cotton_candy", shape, 2, hp, maxHp);
+    }
+
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused()) return;
         CardBase::OnStep(world);
@@ -1358,14 +1714,12 @@ public:
     void OnCreate(BattleWorld& world) override {
         CardBase::OnCreate(world);
         spriteName = ShapeSuffixSprite("spr_dragon_fruit", shape, 2);
-        // Trigger initial flame burst quickly after planting, then every cycle (240f)
-        if (cycle > 45) {
-            attackTimer = cycle - 45;
-        }
     }
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused()) return;
+        const bool canAct = StepCardStatusAndCheckCanAct(*this, world);
+        if (!alive) return;
         if (!isFrozen && !isMedusaStatue) {
             ++lifeTimer_;
             if (lifeTimer_ > 13 * 60) {
@@ -1373,7 +1727,29 @@ public:
                 return;
             }
         }
-        CardBase::OnStep(world);
+        if (!canAct) return;
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 17 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 120);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            pulsed_ = false;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if (!pulsed_ && attackTimer >= curCycle - 8 * effFlash) {
+                pulsed_ = true;
+                OnAttack(world);
+            }
+        } else {
+            if (!pulsed_) {
+                OnAttack(world);
+            }
+            attackTimer = 0;
+            pulsed_ = false;
+            state = CardState::Idle;
+        }
     }
 
     void OnAttack(BattleWorld& world) override {
@@ -1389,7 +1765,7 @@ public:
                 const int r = gridRow + dr;
                 if (world.IsInsideGrid(c, r)) {
                     const WorldPos p = world.GridToWorld(c, r);
-                    BattleEventBus::Instance().EmitVfx("spr_burn_effect", p.x, p.y, 1.6f, 24);
+                    BattleEventBus::Instance().EmitVfx("spr_burn_effect", p.x, p.y, 1.6f, 70);
                 }
             }
         }
@@ -1398,6 +1774,7 @@ public:
 
 private:
     int lifeTimer_ = 0;
+    bool pulsed_ = false;
 };
 
 // 4. durian (榴莲 / 雪山榴莲 / 冰河世纪榴莲)
@@ -1415,6 +1792,8 @@ public:
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused()) return;
+        const bool canAct = StepCardStatusAndCheckCanAct(*this, world);
+        if (!alive) return;
         if (!isFrozen && !isMedusaStatue) {
             ++lifeTimer_;
             if (lifeTimer_ > maxLifeFrames_) {
@@ -1422,7 +1801,29 @@ public:
                 return;
             }
         }
-        CardBase::OnStep(world);
+        if (!canAct) return;
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 11 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 60);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            pulsed_ = false;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if (!pulsed_ && attackTimer >= curCycle - 8 * effFlash) {
+                pulsed_ = true;
+                OnAttack(world);
+            }
+        } else {
+            if (!pulsed_) {
+                OnAttack(world);
+            }
+            attackTimer = 0;
+            pulsed_ = false;
+            state = CardState::Idle;
+        }
     }
 
     void OnAttack(BattleWorld& world) override {
@@ -1437,7 +1838,7 @@ public:
                 const int r = gridRow + dr;
                 if (world.IsInsideGrid(c, r)) {
                     const WorldPos p = world.GridToWorld(c, r);
-                    BattleEventBus::Instance().EmitVfx("spr_durian_effect", p.x, p.y, 1.6f, 22);
+                    BattleEventBus::Instance().EmitVfx("spr_durian_effect", p.x, p.y, 1.6f, 90);
                 }
             }
         }
@@ -1446,6 +1847,7 @@ public:
 private:
     int maxLifeFrames_ = 600;
     int lifeTimer_ = 0;
+    bool pulsed_ = false;
 };
 
 // 5. pineapple_explosive_bread (菠萝爆炸面包 / 独角菠萝面包 / 皇冠菠萝面包)
@@ -1464,13 +1866,14 @@ public:
 
     void OnDamaged(BattleWorld& world, float damage) override {
         CardBase::OnDamaged(world, damage);
+        spriteName = TieredDamageSprite("spr_pineapple_explosive_bread", shape, 2, hp, maxHp);
         if (hp <= 0.0f && !exploded_) {
             TriggerExplosion(world);
         }
     }
 
     void OnDestroy(BattleWorld& world) override {
-        if (hp <= 0.0f && !exploded_) {
+        if (!exploded_) {
             TriggerExplosion(world);
         }
     }
@@ -1492,7 +1895,7 @@ private:
         }
         const int s = std::clamp(shape, 0, 2);
         const std::string vfx = "spr_pineapple_explosive_bread_" + std::to_string(s) + "_explosion";
-        BattleEventBus::Instance().EmitVfx(vfx, x, y, (shape >= 2) ? 2.2f : 1.8f, 28);
+        BattleEventBus::Instance().EmitVfx(vfx, x, y, (shape >= 2) ? 2.2f : 1.8f, 35);
         BattleEventBus::Instance().EmitSfx("snd_coke_bomb_explode", 0.90f);
     }
 
@@ -1565,15 +1968,12 @@ private:
         c.medusaStatueTimer = 0;
         c.isMedusaStatue = false;
         c.awakeBuffTimer = std::max(c.awakeBuffTimer, 600);
-        if (c.state == CardState::Sleep) {
-            c.state = CardState::Idle;
-        }
         if (c.originCycle > 0) {
             c.cycle = c.originCycle;
             c.attackTimer = std::max(c.attackTimer, c.cycle - 1);
         }
         c.flashValue = 130.0f;
-        BattleEventBus::Instance().EmitVfx("spr_card_heal_effect", c.x, c.y, 1.6f, 22);
+        BattleEventBus::Instance().EmitVfx("spr_card_heal_effect", c.x, c.y, 1.6f, 50);
     }
 
     int animTicks_ = 0;
@@ -1590,43 +1990,52 @@ public:
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused()) return;
-        if (iceTimer > 0) { --iceTimer; isSlowdown = true; } else { isSlowdown = false; }
-        if (frozenTimer > 0) { --frozenTimer; isFrozen = true; } else { isFrozen = false; }
-        if (medusaStatueTimer > 0 && --medusaStatueTimer <= 0) { isMedusaStatue = false; }
-        if (hp <= 0.0f) { alive = false; return; }
-        if (flashValue > 0.0f) { flashValue = std::max(0.0f, flashValue - 10.0f); }
-        if (isFrozen || isMedusaStatue || state == CardState::Sleep) return;
+        if (!StepCardStatusAndCheckCanAct(*this, world)) return;
 
         // Pair with closest lower lightning_baguette in the same column
         CardBase* partner = FindLowerColumnPartner(world);
         if (!partner) {
-            secondStrikeDelay_ = 0;
+            if (!IsLowerPoleOfUpperPair(world)) {
+                attackTimer = 0;
+                arcFired_ = false;
+                state = CardState::Idle;
+            }
+            return;
+        }
+        if (partner->isFrozen || partner->isMedusaStatue || partner->state == CardState::Sleep) {
             return;
         }
 
-        if (secondStrikeDelay_ > 0) {
-            --secondStrikeDelay_;
-            if (secondStrikeDelay_ == 0) {
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 6 * effFlash;
+        const int period = std::max(windup + 1, cycle > 0 ? cycle : 600);
+        if (attackTimer < period - windup) {
+            ++attackTimer;
+            arcFired_ = false;
+            state = CardState::Idle;
+            partner->attackTimer = attackTimer;
+            partner->state = CardState::Idle;
+        } else if (attackTimer < period) {
+            ++attackTimer;
+            state = CardState::Attack;
+            partner->attackTimer = attackTimer;
+            partner->state = CardState::Attack;
+            if (!arcFired_ && attackTimer >= period - 20) {
+                arcFired_ = true;
                 DischargeArc(world, *partner);
             }
-        }
-
-        const int period = isSlowdown ? (originCycle * 2) : originCycle;
-        ++attackTimer;
-        partner->attackTimer = attackTimer;
-        if (attackTimer >= period - 30) {
-            state = CardState::Attack;
-            partner->state = CardState::Attack;
-        }
-        if (attackTimer >= period) {
-            attackTimer = 0;
-            partner->attackTimer = 0;
-            state = CardState::Idle;
-            partner->state = CardState::Idle;
-            DischargeArc(world, *partner);
-            if (shape >= 2) {
-                secondStrikeDelay_ = 20; // Shape 2 fires a double ion discharge!
+        } else {
+            if (!arcFired_) {
+                DischargeArc(world, *partner);
             }
+            if (shape >= 2) {
+                DischargeArc(world, *partner);
+            }
+            attackTimer = 0;
+            arcFired_ = false;
+            state = CardState::Idle;
+            partner->attackTimer = 0;
+            partner->state = CardState::Idle;
         }
     }
 
@@ -1638,7 +2047,22 @@ public:
     }
 
 private:
+    bool IsLowerPoleOfUpperPair(BattleWorld& world) const {
+        int aboveCount = 0;
+        for (const auto& up : world.GetCards()) {
+            const CardBase* c = up.get();
+            if (c && c->alive && c->cardId == "lightning_baguette" &&
+                c->gridCol == gridCol && c->gridRow < gridRow) {
+                ++aboveCount;
+            }
+        }
+        return (aboveCount % 2) == 1;
+    }
+
     CardBase* FindLowerColumnPartner(BattleWorld& world) const {
+        if (IsLowerPoleOfUpperPair(world)) {
+            return nullptr;
+        }
         CardBase* best = nullptr;
         for (const auto& up : world.GetCards()) {
             CardBase* c = up.get();
@@ -1649,18 +2073,6 @@ private:
                     best = c;
                 }
             }
-        }
-        // Only act as the upper parent if there is no unpaired baguette directly above us
-        int aboveCount = 0;
-        for (const auto& up : world.GetCards()) {
-            const CardBase* c = up.get();
-            if (c && c->alive && c->cardId == "lightning_baguette" &&
-                c->gridCol == gridCol && c->gridRow < gridRow) {
-                ++aboveCount;
-            }
-        }
-        if (aboveCount % 2 == 1) {
-            return nullptr; // We are the lower pole of an upper pair
         }
         return best;
     }
@@ -1677,13 +2089,13 @@ private:
         }
         for (int r = gridRow; r < partner.gridRow; ++r) {
             const float vy = y + kGridCellSizeY * (static_cast<float>(r - gridRow) + 0.5f);
-            BattleEventBus::Instance().EmitVfx("spr_lightning_baguette_thunder", x, vy, 1.8f, 20);
+            BattleEventBus::Instance().EmitVfx("spr_lightning_baguette_thunder", x, vy, 1.8f, 15);
         }
         flashValue = 160.0f;
         BattleEventBus::Instance().EmitSfx("snd_mouse_explode", 0.75f);
     }
 
-    int secondStrikeDelay_ = 0;
+    bool arcFired_ = false;
 };
 
 // 8. bull_firework (金牛烟花 / 迷幻金牛烟花 / 璀璨金牛烟花)
@@ -1724,7 +2136,7 @@ public:
                                      ShapeSuffixSprite("spr_bull_firework_bullet", shape, 2));
 
             BattleEventBus::Instance().EmitVfx(
-                ShapeSuffixSprite("spr_bull_firework_effect", shape, 2), x, y, 1.9f, 26);
+                ShapeSuffixSprite("spr_bull_firework_effect", shape, 2), x, y, 1.9f, 30);
             BattleEventBus::Instance().EmitSfx("snd_coke_bomb_explode", 0.90f);
             alive = false;
         }
@@ -1743,6 +2155,9 @@ public:
         spriteName = "spr_magic_chicken";
         originCycle = 0;
         cycle = 0;
+        // Upstream Create_0.gml: plant_type = "coffee" -> resides in CardLayer::Floating
+        // so it renders in front of and never blocks the transformed target card.
+        RelocateCardLayer(world, *this, CardLayer::Floating);
         ResolveMimicTarget(world);
     }
 
@@ -1756,8 +2171,34 @@ public:
         CardBase::OnStep(world);
         if (!alive) return;
 
+        const int effFlash = isSlowdown ? 10 : 5;
         ++transformTicks_;
-        if (transformTicks_ == 74) {
+        // Upstream Step_0.gml:13: spawn target card at 15 * current_flash_speed - 1 (tick 74),
+        // then continue playing frames 15..28 smoke dissipation until 29 * current_flash_speed - 1 (tick 144).
+        if (!spawnedTarget_ && transformTicks_ == 15 * effFlash - 1) {
+            spawnedTarget_ = true;
+            if (GridCell* cell = world.GetCellMutable(gridCol, gridRow)) {
+                const int lIdx = static_cast<int>(layer);
+                if (cell->cardLayers[lIdx] == id) {
+                    cell->cardLayers[lIdx] = kInvalidEntityId;
+                }
+            }
+            layer = CardLayer::Floating;
+            depth = -(static_cast<float>(gridRow) * 45.0f) -
+                    static_cast<float>(CardLayer::Floating) * 2.0f;
+            if (const CardDef* def = world.FindCardDef(targetCardId_)) {
+                // If mimicking an upgrade card onto an empty cell, seed its base targetCard first
+                // so SpawnCardDirect's CanPlaceCard upgrade gate succeeds cleanly.
+                const CardShapeStats& shapeDef = def->GetShape(targetShape_);
+                if (!shapeDef.targetCard.empty() && shapeDef.targetCard != "none" &&
+                    !world.CanPlaceCard(targetCardId_, gridCol, gridRow, targetShape_)) {
+                    world.SpawnCardDirect(shapeDef.targetCard, gridCol, gridRow, 0, targetStar_, 0);
+                }
+                world.SpawnCardDirect(targetCardId_, gridCol, gridRow,
+                                      targetShape_, targetStar_, targetSkill_);
+            }
+        }
+        if (transformTicks_ > 29 * effFlash - 1) {
             if (GridCell* cell = world.GetCellMutable(gridCol, gridRow)) {
                 const int lIdx = static_cast<int>(layer);
                 if (cell->cardLayers[lIdx] == id) {
@@ -1765,53 +2206,111 @@ public:
                 }
             }
             alive = false;
-            if (!targetCardId_.empty() && world.FindCardDef(targetCardId_) != nullptr) {
-                world.SpawnCardDirect(targetCardId_, gridCol, gridRow, targetShape_, targetStar_);
+        }
+    }
+
+    void OnDestroy(BattleWorld& world) override {
+        if (GridCell* cell = world.GetCellMutable(gridCol, gridRow)) {
+            const int lIdx = static_cast<int>(layer);
+            if (cell->cardLayers[lIdx] == id) {
+                cell->cardLayers[lIdx] = kInvalidEntityId;
             }
-            BattleEventBus::Instance().EmitVfx("spr_place_effect", x, y + 12.0f, 1.8f, 18);
-            BattleEventBus::Instance().EmitSfx("snd_place2", 0.85f);
         }
     }
 
 private:
+    static bool IsMimicIgnored(const std::string& cid) {
+        return cid.empty() || cid == "magic_chicken" || cid == "ice_cream" || cid == "player";
+    }
+
     void ResolveMimicTarget(BattleWorld& world) {
-        // 1. Check seed bank slots for most recently placed slot (minimum elapsed cooldown)
+        // 0. Authoritative per-battle prev_place_id tracked by BattleWorld / SpriteAnimSystem.
+        const std::string prevId = SpriteAnimSystem::GetBattlePrevPlacedCardId(world);
+        if (!IsMimicIgnored(prevId)) {
+            targetCardId_ = prevId;
+            int bestElapsed = 999999;
+            const CardSlotSelection* matchedSlot = nullptr;
+            for (const auto& s : world.GetSlots()) {
+                if (s.cardId != prevId) continue;
+                const int maxCd = std::max(s.maxCooldown, s.cooldownRemaining);
+                const int elapsed = (s.cooldownRemaining > 0) ? (maxCd - s.cooldownRemaining) : 999998;
+                if (!matchedSlot || elapsed < bestElapsed) {
+                    bestElapsed = elapsed;
+                    matchedSlot = &s;
+                }
+            }
+            if (matchedSlot != nullptr) {
+                targetShape_ = matchedSlot->shape;
+                targetStar_ = matchedSlot->star;
+                targetSkill_ = matchedSlot->skill;
+                return;
+            }
+            const CardBase* matchedCard = nullptr;
+            for (const auto& up : world.GetCards()) {
+                const CardBase* c = up.get();
+                if (!c || !c->alive || c->id == id || c->cardId != prevId) continue;
+                if (!matchedCard || c->id > matchedCard->id) {
+                    matchedCard = c;
+                }
+            }
+            if (matchedCard != nullptr) {
+                targetShape_ = matchedCard->shape;
+                targetStar_ = matchedCard->star;
+                targetSkill_ = matchedCard->skill;
+            }
+            return;
+        }
+
+        // 1. Check most recently allocated alive battlefield card (c->id < this->id)
+        const CardBase* newestBoardCard = nullptr;
+        for (const auto& up : world.GetCards()) {
+            const CardBase* c = up.get();
+            if (!c || !c->alive || c->id == id || IsMimicIgnored(c->cardId)) continue;
+            if (c->id < id && (!newestBoardCard || c->id > newestBoardCard->id)) {
+                newestBoardCard = c;
+            }
+        }
+
+        // 2. Check seed bank slots for most recently placed cooling slot (minimum elapsed cooldown).
+        //    This also captures instant/consumed cards (bombs, sea_salt, coffee_grounds) that already
+        //    detonated and left the board!
         int minElapsed = 999999;
+        const CardSlotSelection* newestCoolingSlot = nullptr;
         for (const auto& s : world.GetSlots()) {
-            if (s.cardId.empty() || s.cardId == "magic_chicken") continue;
+            if (IsMimicIgnored(s.cardId)) continue;
             if (s.cooldownRemaining > 0) {
                 const int maxCd = std::max(s.maxCooldown, s.cooldownRemaining);
                 const int elapsed = maxCd - s.cooldownRemaining;
                 if (elapsed < minElapsed) {
                     minElapsed = elapsed;
-                    targetCardId_ = s.cardId;
-                    targetShape_ = s.shape;
-                    targetStar_ = s.star;
+                    newestCoolingSlot = &s;
                 }
             }
         }
-        if (!targetCardId_.empty()) return;
 
-        // 2. Check alive battlefield cards for most recently allocated EntityId < this->id
-        EntityId bestId = kInvalidEntityId;
-        for (const auto& up : world.GetCards()) {
-            const CardBase* c = up.get();
-            if (!c || !c->alive || c->id == id || c->cardId == "magic_chicken") continue;
-            if (c->id < id && c->id > bestId) {
-                bestId = c->id;
-                targetCardId_ = c->cardId;
-                targetShape_ = c->shape;
-                targetStar_ = c->star;
-            }
+        if (newestCoolingSlot != nullptr) {
+            targetCardId_ = newestCoolingSlot->cardId;
+            targetShape_ = newestCoolingSlot->shape;
+            targetStar_ = newestCoolingSlot->star;
+            targetSkill_ = newestCoolingSlot->skill;
+            return;
         }
-        if (!targetCardId_.empty()) return;
 
-        // 3. Fallback to first non-magic_chicken slot or registered starter card
+        if (newestBoardCard != nullptr) {
+            targetCardId_ = newestBoardCard->cardId;
+            targetShape_ = newestBoardCard->shape;
+            targetStar_ = newestBoardCard->star;
+            targetSkill_ = newestBoardCard->skill;
+            return;
+        }
+
+        // 3. Fallback to first eligible deck slot or registered starter card
         for (const auto& s : world.GetSlots()) {
-            if (!s.cardId.empty() && s.cardId != "magic_chicken") {
+            if (!IsMimicIgnored(s.cardId)) {
                 targetCardId_ = s.cardId;
                 targetShape_ = s.shape;
                 targetStar_ = s.star;
+                targetSkill_ = s.skill;
                 return;
             }
         }
@@ -1825,7 +2324,9 @@ private:
     std::string targetCardId_;
     int targetShape_ = 0;
     int targetStar_ = 0;
+    int targetSkill_ = 0;
     int transformTicks_ = 0;
+    bool spawnedTarget_ = false;
 };
 
 // 10. xinjiang_fried_noodles (新疆炒面 / 刀削拉面 / 真刀削拉面)
@@ -1836,13 +2337,60 @@ public:
         spriteName = ShapeSuffixSprite("spr_xinjiang_fried_noodles", shape, 2);
     }
 
+    void OnStep(BattleWorld& world) override {
+        if (world.IsPaused()) return;
+        if (!StepCardStatusAndCheckCanAct(*this, world)) return;
+
+        const float reach = ((shape >= 2) ? 4.5f : 3.5f) * kGridCellSizeX + 20.0f;
+        bool hasEnemy = false;
+        for (const auto& up : world.GetEnemies()) {
+            const EnemyBase* e = up.get();
+            if (!e || !e->alive || e->hp <= 0.0f || e->gridRow != gridRow) continue;
+            if (!CanHitNormal(world, *e)) continue;
+            const float dx = e->x - x;
+            if (dx > -15.0f && dx <= reach) {
+                hasEnemy = true;
+                break;
+            }
+        }
+        if (!hasEnemy) {
+            attackTimer = 0;
+            slapped_ = false;
+            state = CardState::Idle;
+            return;
+        }
+        // Upstream obj_xinjiang_fried_noodles/Step_0.gml: flash_speed = 3 during CARD_STATE.ATTACK!
+        const int atkFlash = isSlowdown ? 6 : 3;
+        const int windup = 10 * atkFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 90);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            slapped_ = false;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if (!slapped_ && attackTimer >= curCycle - 5 * atkFlash) {
+                slapped_ = true;
+                OnAttack(world);
+            }
+        } else {
+            if (!slapped_) {
+                OnAttack(world);
+            }
+            attackTimer = 0;
+            slapped_ = false;
+            state = CardState::Idle;
+        }
+    }
+
     void OnAttack(BattleWorld& world) override {
         const float reach = ((shape >= 2) ? 4.5f : 3.5f) * kGridCellSizeX + 20.0f;
         std::vector<EnemyBase*> targets;
         for (const auto& up : world.GetEnemies()) {
             EnemyBase* e = up.get();
             if (!e || !e->alive || e->hp <= 0.0f || e->gridRow != gridRow) continue;
-            if (e->feature == TargetFeature::Air) continue;
+            if (!CanHitNormal(world, *e)) continue;
             const float dx = e->x - x;
             if (dx > -15.0f && dx <= reach) {
                 targets.push_back(e);
@@ -1862,6 +2410,9 @@ public:
         }
         BattleEventBus::Instance().EmitSfx("snd_hit2", 0.60f);
     }
+
+private:
+    bool slapped_ = false;
 };
 
 // 11 & 12. king_long_bao & king_triple_long_bao (国王小笼包 & 三向国王小笼包)
@@ -1874,19 +2425,27 @@ public:
         maxBuns_ = (shape >= 2) ? 5 : (shape == 1 ? 3 : 2);
         bunSlots_.clear();
         bunSlots_.push_back({false, atk > 0.0f ? atk : 10.0f});
-        // Occupy Floating while hungry so Main bun cards can be dropped onto the same cell!
-        RelocateCardLayer(world, *this, CardLayer::Floating);
+        // Occupy Overlay while hungry so Main bun cards can be dropped onto the same cell,
+        // Floating support cards (ice_cream / sea_salt / soda_bubble) remain placeable,
+        // and enemies can still bite the king bun!
+        RelocateCardLayer(world, *this, CardLayer::Overlay);
+        if (layer == CardLayer::Main) {
+            RelocateCardLayer(world, *this, CardLayer::Floating);
+        }
         UpdateKingSprite();
     }
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused()) return;
-        if (!isFrozen && !isMedusaStatue && state != CardState::Sleep) {
+        const bool canAct = StepCardStatusAndCheckCanAct(*this, world);
+        if (!alive) return;
+        if (canAct) {
             TryAbsorbCoLocatedBun(world);
             if (state == CardState::Grow) {
                 ++upgradeTicks_;
                 UpdateKingSprite();
-                if (upgradeTicks_ >= 49) {
+                const int growDuration = 10 * (isSlowdown ? 10 : 5);
+                if (upgradeTicks_ >= growDuration) {
                     upgradeTicks_ = 0;
                     state = CardState::Idle;
                     UpdateKingSprite();
@@ -1895,35 +2454,44 @@ public:
             }
         }
         UpdateKingSprite();
-        CardBase::OnStep(world);
+        if (!canAct) return;
+
+        if (!HasKingTarget(world)) {
+            attackTimer = 0;
+            state = CardState::Idle;
+            return;
+        }
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 7 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 90);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+        } else {
+            OnAttack(world);
+            attackTimer = 0;
+            state = CardState::Idle;
+        }
     }
 
     void OnAttack(BattleWorld& world) override {
         if (state == CardState::Grow) return;
-        bool hasTarget = false;
-        for (const auto& up : world.GetEnemies()) {
-            const EnemyBase* e = up.get();
-            if (!e || !e->alive || e->hp <= 0.0f || e->feature == TargetFeature::Air) continue;
-            if (e->gridRow == gridRow && e->x >= x - 20.0f) {
-                hasTarget = true;
-                break;
-            }
-            if (tripleMode_ && std::fabs(e->x - x) <= 100.0f) {
-                hasTarget = true;
-                break;
-            }
-        }
-        if (!hasTarget) return;
+        if (!HasKingTarget(world)) return;
 
         for (size_t i = 0; i < bunSlots_.size(); ++i) {
             const BunSlot& slot = bunSlots_[i];
             const float offset = 20.0f * static_cast<float>(i);
             PendingBulletInit hCfg{};
             hCfg.vx = 8.5f;
+            // Upstream obj_king_long_bao & obj_king_triple_long_bao/Other_11.gml:
+            // horiz (x + 20*i, drawY - 80), vert (x, drawY - 95 +- 20*i); drawY = y + 22.
             SpawnConfiguredBullet(
                 world,
                 slot.isIce ? "p4b_bullet_king_ice_bun" : "p4b_bullet_king_bun",
-                x + 24.0f + offset, y - 14.0f, gridRow,
+                x + offset, y - 58.0f, gridRow,
                 slot.damage, slot.isIce ? DamageType::Ice : DamageType::Normal, hCfg);
 
             if (tripleMode_) {
@@ -1932,7 +2500,7 @@ public:
                 SpawnConfiguredBullet(
                     world,
                     slot.isIce ? "p4b_bullet_king_ice_bun_vert" : "p4b_bullet_king_bun_vert",
-                    x, y + offset, gridRow,
+                    x, y - 73.0f + offset, gridRow,
                     slot.damage, slot.isIce ? DamageType::Ice : DamageType::Normal, downCfg);
 
                 PendingBulletInit upCfg{};
@@ -1940,7 +2508,7 @@ public:
                 SpawnConfiguredBullet(
                     world,
                     slot.isIce ? "p4b_bullet_king_ice_bun_vert" : "p4b_bullet_king_bun_vert",
-                    x, y - 24.0f - offset, gridRow,
+                    x, y - 73.0f - offset, gridRow,
                     slot.damage, slot.isIce ? DamageType::Ice : DamageType::Normal, upCfg);
             }
         }
@@ -1948,6 +2516,19 @@ public:
     }
 
 private:
+    bool HasKingTarget(BattleWorld& world) const {
+        for (const auto& up : world.GetEnemies()) {
+            const EnemyBase* e = up.get();
+            if (!e || !e->alive || e->hp <= 0.0f || !CanHitNormal(world, *e)) continue;
+            if (e->gridRow == gridRow && e->x >= x - 20.0f) {
+                return true;
+            }
+            if (tripleMode_ && std::fabs(e->x - x) <= 100.0f) {
+                return true;
+            }
+        }
+        return false;
+    }
     struct BunSlot {
         bool isIce = false;
         float damage = 10.0f;
@@ -2061,6 +2642,12 @@ public:
         invincible = true;
         originCycle = 0;
         cycle = 0;
+        // Upstream cards_init.gml per-star flame_produce table [0..16] for chili_powder:
+        static constexpr std::array<int, 17> kStarFlameProduce{{
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 35, 37, 39, 41, 44, 48, 52, 56
+        }};
+        const int clampedStar = std::clamp(star, 0, 16);
+        flameProduce = std::max(flameProduce, kStarFlameProduce[static_cast<size_t>(clampedStar)]);
     }
 
     void OnStep(BattleWorld& world) override {
@@ -2071,8 +2658,12 @@ public:
         if (!triggered_) {
             for (const auto& up : world.GetEnemies()) {
                 const EnemyBase* e = up.get();
-                if (e && e->alive && e->hp > 0.0f && e->gridRow == gridRow &&
-                    std::fabs(e->x - x) <= 121.0f) {
+                if (!e || !e->alive || e->hp <= 0.0f || e->gridRow != gridRow) continue;
+                if (e->feature == TargetFeature::Underground || e->state == EnemyState::Dig ||
+                    IsStealthedGhost(world, *e)) {
+                    continue;
+                }
+                if (std::fabs(e->x - x) <= 121.0f) {
                     triggered_ = true;
                     windup_ = isSlowdown ? 80 : 40;
                     state = CardState::Attack;
@@ -2082,39 +2673,61 @@ public:
             return;
         }
 
+        if (isFrozen || isMedusaStatue || state == CardState::Sleep) {
+            return;
+        }
+
         --windup_;
         if (windup_ <= 0) {
-            const float dmg = (atk > 0.0f) ? atk : 900.0f;
-            const BombRect rects[2] = {
-                BombRect{2.0f * kGridCellSizeX, 0},
-                BombRect{100.0f, 1}};
-            const BombRect s2Rects[1] = {BombRect{200.0f, 1}};
-            const BombRect* activeRects = (shape < 2) ? rects : s2Rects;
-            const size_t rectCount = (shape < 2) ? 2u : 1u;
-            for (const auto& up : world.GetEnemies()) {
-                EnemyBase* e = up.get();
-                if (!e || !e->alive || e->hp <= 0.0f) continue;
-                if (BombInBlast(*e, x, gridRow, activeRects, rectCount)) {
-                    BombHitEnemy(world, *e, dmg);
-                }
+            Detonate(world);
+            alive = false;
+        }
+    }
+
+    void OnDestroy(BattleWorld& world) override {
+        // Upstream obj_chili_powder/Destroy_0.gml: blast always triggers on destroy/shovel,
+        // while flames only drop when enemy_encounted (triggered_) is true!
+        if (!exploded_) {
+            Detonate(world);
+        }
+    }
+
+private:
+    void Detonate(BattleWorld& world) {
+        if (exploded_) return;
+        exploded_ = true;
+        const float dmg = (atk > 0.0f) ? atk : 900.0f;
+        const BombRect rects[2] = {
+            BombRect{2.0f * kGridCellSizeX, 0},
+            BombRect{100.0f, 1}};
+        const BombRect s2Rects[1] = {BombRect{200.0f, 1}};
+        const BombRect* activeRects = (shape < 2) ? rects : s2Rects;
+        const size_t rectCount = (shape < 2) ? 2u : 1u;
+        for (const auto& up : world.GetEnemies()) {
+            EnemyBase* e = up.get();
+            if (!e || !e->alive || e->hp <= 0.0f) continue;
+            if (BombInBlast(*e, x, gridRow, activeRects, rectCount)) {
+                BombHitEnemy(world, *e, dmg);
             }
+        }
+        if (triggered_) {
+            // Upstream v3.2.0: shape 0 drops 2 flames; shape >= 1 (1转/2转) drops 4 flames!
             const int flameCount = (shape >= 1) ? 4 : 2;
             const int flameValue = (flameProduce > 0) ? flameProduce : 25;
             for (int i = 0; i < flameCount; ++i) {
                 const float fx = x + static_cast<float>((i - 1) * 22);
                 world.SpawnFlame(fx, y - 50.0f, y + 12.0f, flameValue);
             }
-            BattleEventBus::Instance().EmitVfx("spr_chili_powder_explode", x, y, 1.9f, 26);
-            if (shape < 2) {
-                BattleEventBus::Instance().EmitVfx("spr_wine_bottle_bomb_explode", x, y, 1.7f, 22);
-            }
-            BattleEventBus::Instance().EmitSfx("snd_coke_bomb_explode", 0.90f);
-            alive = false;
         }
+        BattleEventBus::Instance().EmitVfx("spr_chili_powder_explode", x, y, 1.9f, 28);
+        if (shape < 2) {
+            BattleEventBus::Instance().EmitVfx("spr_wine_bottle_bomb_explode", x, y, 1.7f, 35);
+        }
+        BattleEventBus::Instance().EmitSfx("snd_coke_bomb_explode", 0.90f);
     }
 
-private:
     bool triggered_ = false;
+    bool exploded_ = false;
     int windup_ = 40;
 };
 
@@ -2127,15 +2740,45 @@ public:
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!world.IsPaused() && secondShotDelay_ > 0 && !isFrozen && !isMedusaStatue) {
-            --secondShotDelay_;
-            if (secondShotDelay_ == 0) {
-                if (EnemyBase* air = FindPriorityAirEnemy(world)) {
-                    FireAt(world, *air);
-                }
-            }
+        if (world.IsPaused()) return;
+        if (!StepCardStatusAndCheckCanAct(*this, world)) return;
+
+        EnemyBase* air = FindPriorityAirEnemy(world);
+        if (!air) {
+            attackTimer = 0;
+            shotMask_ = 0;
+            state = CardState::Idle;
+            return;
         }
-        CardBase::OnStep(world);
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 15 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 150);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            shotMask_ = 0;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if ((shotMask_ & 1) == 0 && attackTimer >= curCycle - 30) {
+                shotMask_ |= 1;
+                FireAt(world, *air);
+            }
+            if (shape >= 2 && (shotMask_ & 2) == 0 && attackTimer >= curCycle - 15) {
+                shotMask_ |= 2;
+                FireAt(world, *air);
+            }
+        } else {
+            if ((shotMask_ & 1) == 0) {
+                FireAt(world, *air);
+            }
+            if (shape >= 2 && (shotMask_ & 2) == 0) {
+                FireAt(world, *air);
+            }
+            attackTimer = 0;
+            shotMask_ = 0;
+            state = CardState::Idle;
+        }
     }
 
     void OnAttack(BattleWorld& world) override {
@@ -2143,7 +2786,7 @@ public:
         if (!air) return;
         FireAt(world, *air);
         if (shape >= 2) {
-            secondShotDelay_ = 15;
+            FireAt(world, *air);
         }
     }
 
@@ -2153,8 +2796,9 @@ private:
         for (const auto& up : world.GetEnemies()) {
             EnemyBase* e = up.get();
             if (!e || !e->alive || e->hp <= 0.0f) continue;
-            if (e->feature != TargetFeature::Air) continue;
-            if (!best || e->x < best->x || (e->x == best->x && e->hp > best->hp)) {
+            if (e->feature != TargetFeature::Air || IsStealthedGhost(world, *e)) continue;
+            if (!best || e->x < best->x ||
+                (std::fabs(e->x - best->x) < 1.0f && e->maxHp > best->maxHp)) {
                 best = e;
             }
         }
@@ -2165,13 +2809,14 @@ private:
         PendingBulletInit cfg{};
         cfg.shape = shape;
         cfg.targetEnemyId = target.id;
+        // Upstream obj_tang_hu_lu/Other_11.gml: (x, drawY - 95); drawY = y + 22 -> y - 73.
         SpawnConfiguredBullet(world, "p4b_bullet_tanghulu",
-                              x, y - 38.0f, gridRow, atk > 0.0f ? atk : 100.0f,
+                              x, y - 73.0f, gridRow, atk > 0.0f ? atk : 100.0f,
                               DamageType::Pierce, cfg);
         BattleEventBus::Instance().EmitSfx("snd_shot", 0.65f);
     }
 
-    int secondShotDelay_ = 0;
+    int shotMask_ = 0;
 };
 
 // 15. beef_hotpot (肥牛火锅 / 酸汤肥牛锅 / 海鲜肥牛锅)
@@ -2182,18 +2827,57 @@ public:
         spriteName = ShapeSuffixSprite("spr_beef_hotpot", shape, 2);
     }
 
+    void OnStep(BattleWorld& world) override {
+        if (world.IsPaused()) return;
+        if (!StepCardStatusAndCheckCanAct(*this, world)) return;
+
+        const float reach = ((shape >= 1) ? 5.5f : 4.5f) * kGridCellSizeX;
+        if (FindNearestRowTarget(world, gridRow, x - 20.0f, reach, false) == nullptr) {
+            attackTimer = 0;
+            steamed_ = false;
+            state = CardState::Idle;
+            return;
+        }
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 43 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 240);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            steamed_ = false;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if (!steamed_ && attackTimer >= curCycle - 34 * effFlash) {
+                steamed_ = true;
+                OnAttack(world);
+            }
+        } else {
+            if (!steamed_) {
+                OnAttack(world);
+            }
+            attackTimer = 0;
+            steamed_ = false;
+            state = CardState::Idle;
+        }
+    }
+
     void OnAttack(BattleWorld& world) override {
         const float reach = ((shape >= 1) ? 5.5f : 4.5f) * kGridCellSizeX;
-        if (!world.FindNearestEnemyInRow(gridRow, x - 20.0f, reach, false)) {
+        if (!FindNearestRowTarget(world, gridRow, x - 20.0f, reach, false)) {
             return;
         }
         PendingBulletInit cfg{};
         cfg.shape = shape;
+        // Upstream obj_beef_hotpot/Other_11.gml: (x, drawY - 75); drawY = y + 22 -> y - 53.
         SpawnConfiguredBullet(world, "p4b_bullet_beef_hotpot",
-                              x, y - 20.0f, gridRow, atk > 0.0f ? atk : 12.0f,
+                              x, y - 53.0f, gridRow, atk > 0.0f ? atk : 12.0f,
                               DamageType::Pierce, cfg);
         BattleEventBus::Instance().EmitSfx("snd_coffee_pot_attack", 0.65f);
     }
+
+private:
+    bool steamed_ = false;
 };
 
 // 16. spicy_pot (麻辣香锅 / 孜然羊肉锅 / 酱香鱿鱼锅)
@@ -2204,28 +2888,68 @@ public:
         spriteName = ShapeSuffixSprite("spr_spicy_pot", shape, 2);
     }
 
-    void OnAttack(BattleWorld& world) override {
-        const int maxCols = (shape >= 1) ? 5 : 4;
-        bool hasTarget = false;
-        for (const auto& up : world.GetEnemies()) {
-            const EnemyBase* e = up.get();
-            if (!e || !e->alive || e->hp <= 0.0f || e->feature == TargetFeature::Air) continue;
-            if (std::abs(e->gridRow - gridRow) <= 1 &&
-                e->gridCol >= gridCol && e->gridCol <= gridCol + maxCols) {
-                hasTarget = true;
-                break;
-            }
+    void OnStep(BattleWorld& world) override {
+        if (world.IsPaused()) return;
+        if (!StepCardStatusAndCheckCanAct(*this, world)) return;
+
+        if (!HasThreeRowTarget(world)) {
+            attackTimer = 0;
+            swept_ = false;
+            state = CardState::Idle;
+            return;
         }
-        if (!hasTarget) return;
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 25 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 180);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            swept_ = false;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if (!swept_ && attackTimer >= curCycle - 6 * effFlash) {
+                swept_ = true;
+                OnAttack(world);
+            }
+        } else {
+            if (!swept_) {
+                OnAttack(world);
+            }
+            attackTimer = 0;
+            swept_ = false;
+            state = CardState::Idle;
+        }
+    }
+
+    void OnAttack(BattleWorld& world) override {
+        if (!HasThreeRowTarget(world)) return;
 
         PendingBulletInit cfg{};
         cfg.shape = shape;
         cfg.startCol = gridCol;
+        // Upstream obj_spicy_pot/Other_11.gml: (x, drawY - 45); drawY = y + 22 -> y - 23.
         SpawnConfiguredBullet(world, "p4b_bullet_spicy_pot",
-                              x, y - 16.0f, gridRow, atk > 0.0f ? atk : 40.0f,
+                              x, y - 23.0f, gridRow, atk > 0.0f ? atk : 40.0f,
                               DamageType::Pierce, cfg);
         BattleEventBus::Instance().EmitSfx("snd_coffee_pot_attack", 0.70f);
     }
+
+private:
+    bool HasThreeRowTarget(BattleWorld& world) const {
+        const float reach = ((shape >= 1) ? 5.5f : 4.5f) * kGridCellSizeX;
+        for (const auto& up : world.GetEnemies()) {
+            const EnemyBase* e = up.get();
+            if (!e || !e->alive || e->hp <= 0.0f || !CanHitNormal(world, *e)) continue;
+            const float dx = e->x - x;
+            if (std::abs(e->gridRow - gridRow) <= 1 && dx > -20.0f && dx <= reach) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool swept_ = false;
 };
 
 // 17. pan_fried_bun (生煎锅 / 水煎包锅 / 驴肉火烧锅)
@@ -2236,21 +2960,42 @@ public:
         spriteName = ShapeSuffixSprite("spr_pan_fried_bun", shape, 2);
     }
 
-    void OnAttack(BattleWorld& world) override {
-        EnemyBase* best = nullptr;
-        int minColDist = 9999;
-        for (const auto& up : world.GetEnemies()) {
-            EnemyBase* e = up.get();
-            if (!e || !e->alive || e->hp <= 0.0f) continue;
-            if (std::abs(e->gridRow - gridRow) <= 1 &&
-                e->gridCol >= gridCol && e->gridCol <= world.GetCols()) {
-                const int d = e->gridCol - gridCol;
-                if (d < minColDist) {
-                    minColDist = d;
-                    best = e;
-                }
-            }
+    void OnStep(BattleWorld& world) override {
+        if (world.IsPaused()) return;
+        if (!StepCardStatusAndCheckCanAct(*this, world)) return;
+
+        if (FindBestThreeRowTarget(world) == nullptr) {
+            attackTimer = 0;
+            lobbed_ = false;
+            state = CardState::Idle;
+            return;
         }
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 15 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 180);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            lobbed_ = false;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if (!lobbed_ && attackTimer >= curCycle - 30) {
+                lobbed_ = true;
+                OnAttack(world);
+            }
+        } else {
+            if (!lobbed_) {
+                OnAttack(world);
+            }
+            attackTimer = 0;
+            lobbed_ = false;
+            state = CardState::Idle;
+        }
+    }
+
+    void OnAttack(BattleWorld& world) override {
+        EnemyBase* best = FindBestThreeRowTarget(world);
         if (!best) return;
 
         const float dist = std::max(60.0f, best->x - (x + 40.0f));
@@ -2263,11 +3008,34 @@ public:
         cfg.targetRow = best->gridRow;
         cfg.throwerY = y;
         cfg.targetEnemyId = best->id;
+        // Upstream obj_pan_fried_bun/Other_11.gml: (x + 40, drawY - 95); drawY = y + 22 -> y - 73.
         SpawnConfiguredBullet(world, "p4b_bullet_pan_bun",
-                              x + 32.0f, y - 42.0f, best->gridRow,
+                              x + 40.0f, y - 73.0f, best->gridRow,
                               atk > 0.0f ? atk : 4.0f, DamageType::Lobbed, cfg);
         BattleEventBus::Instance().EmitSfx("snd_throw", 0.65f);
     }
+
+private:
+    EnemyBase* FindBestThreeRowTarget(BattleWorld& world) const {
+        EnemyBase* best = nullptr;
+        int minColDist = 9999;
+        for (const auto& up : world.GetEnemies()) {
+            EnemyBase* e = up.get();
+            if (!e || !e->alive || e->hp <= 0.0f) continue;
+            if (!CanHitThrow(world, *e)) continue;
+            if (std::abs(e->gridRow - gridRow) <= 1 &&
+                e->gridCol >= gridCol && e->gridCol <= world.GetCols()) {
+                const int d = e->gridCol - gridCol;
+                if (d < minColDist || (d == minColDist && best && e->x < best->x)) {
+                    minColDist = d;
+                    best = e;
+                }
+            }
+        }
+        return best;
+    }
+
+    bool lobbed_ = false;
 };
 
 // 18. coal_starfish (炭烧海星 / 芝士焗海星 / 芥末海星刺身)
@@ -2279,50 +3047,84 @@ public:
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!world.IsPaused()) {
-            if (shape < 1) {
-                ++drownTimer_;
-                if (drownTimer_ % 60 == 0 && !HasSodaBubbleOrWater(world, gridCol, gridRow)) {
-                    OnDamaged(world, 0.05f * maxHp);
-                }
-            }
-            if (secondVolleyDelay_ > 0 && !isFrozen && !isMedusaStatue) {
-                --secondVolleyDelay_;
-                if (secondVolleyDelay_ == 0) {
-                    FireFiveStarVolley(world);
-                }
+        if (world.IsPaused()) return;
+        if (shape < 1) {
+            ++drownTimer_;
+            if (drownTimer_ % 60 == 0 && !HasSodaBubbleOrWater(world, gridCol, gridRow)) {
+                OnDamaged(world, 0.05f * maxHp);
+                if (!alive) return;
             }
         }
-        CardBase::OnStep(world);
+        if (!StepCardStatusAndCheckCanAct(*this, world)) return;
+
+        if (!HasStarTarget(world)) {
+            attackTimer = 0;
+            shotMask_ = 0;
+            state = CardState::Idle;
+            return;
+        }
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int atkFrames = (shape >= 2) ? 16 : 21;
+        const int windup = atkFrames * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 120);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            shotMask_ = 0;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if ((shotMask_ & 1) == 0 && attackTimer >= curCycle - 8 * effFlash) {
+                shotMask_ |= 1;
+                FireFiveStarVolley(world);
+            }
+            if (shape >= 2 && (shotMask_ & 2) == 0 && attackTimer >= curCycle - 5 * effFlash) {
+                shotMask_ |= 2;
+                FireFiveStarVolley(world);
+            }
+        } else {
+            if ((shotMask_ & 1) == 0) {
+                FireFiveStarVolley(world);
+            }
+            if (shape >= 2 && (shotMask_ & 2) == 0) {
+                FireFiveStarVolley(world);
+            }
+            attackTimer = 0;
+            shotMask_ = 0;
+            state = CardState::Idle;
+        }
     }
 
     void OnAttack(BattleWorld& world) override {
-        bool hasEnemy = false;
-        for (const auto& up : world.GetEnemies()) {
-            const EnemyBase* e = up.get();
-            if (!e || !e->alive || e->hp <= 0.0f || e->feature == TargetFeature::Air) continue;
-            if (e->gridRow == gridRow || e->gridCol >= gridCol) {
-                hasEnemy = true;
-                break;
-            }
-        }
-        if (!hasEnemy) return;
+        if (!HasStarTarget(world)) return;
 
         FireFiveStarVolley(world);
         if (shape >= 2) {
-            secondVolleyDelay_ = 15;
+            FireFiveStarVolley(world);
         }
     }
 
 private:
+    bool HasStarTarget(BattleWorld& world) const {
+        for (const auto& up : world.GetEnemies()) {
+            const EnemyBase* e = up.get();
+            if (!e || !e->alive || e->hp <= 0.0f || !CanHitNormal(world, *e)) continue;
+            if (e->gridRow == gridRow || e->gridCol >= gridCol) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void FireFiveStarVolley(BattleWorld& world) {
         struct Dir { float ox; float oy; float vx; float vy; bool sameRowOnly; };
+        // Upstream obj_coal_starfish/Other_11.gml: (-40,-45), (0,-45), (0,-95), (+40,-45), (+40,-45) + footOffset 22.
         static constexpr std::array<Dir, 5> kDirs{{
-            {-32.0f, -14.0f, -8.0f,  0.0f, true},
-            {  0.0f, -14.0f,  0.0f,  8.0f, false},
-            {  0.0f, -34.0f,  0.0f, -8.0f, false},
-            { 32.0f, -20.0f,  6.0f, -4.5f, false},
-            { 32.0f, -12.0f,  6.0f,  4.5f, false},
+            {-40.0f, -23.0f, -8.0f,  0.0f, true},
+            {  0.0f, -23.0f,  0.0f,  8.0f, false},
+            {  0.0f, -73.0f,  0.0f, -8.0f, false},
+            { 40.0f, -23.0f,  6.0f, -4.5f, false},
+            { 40.0f, -23.0f,  6.0f,  4.5f, false},
         }};
         const float dmg = (atk > 0.0f) ? atk : 13.0f;
         for (const auto& d : kDirs) {
@@ -2338,7 +3140,7 @@ private:
     }
 
     int drownTimer_ = 0;
-    int secondVolleyDelay_ = 0;
+    int shotMask_ = 0;
 };
 
 // 19. curry_lobster_cannon (咖喱龙虾炮 / 麻辣龙虾炮 / 加农龙虾炮)
@@ -2350,39 +3152,80 @@ public:
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!world.IsPaused()) {
-            if (shape < 1) {
-                ++drownTimer_;
-                if (drownTimer_ % 60 == 0 && !HasSodaBubbleOrWater(world, gridCol, gridRow)) {
-                    OnDamaged(world, 0.05f * maxHp);
-                }
-            }
-            if (burstRemaining_ > 0 && !isFrozen && !isMedusaStatue) {
-                --burstDelay_;
-                if (burstDelay_ <= 0) {
-                    LaunchShell(world);
-                    --burstRemaining_;
-                    burstDelay_ = 15;
-                }
+        if (world.IsPaused()) return;
+        if (shape < 1) {
+            ++drownTimer_;
+            if (drownTimer_ % 60 == 0 && !HasSodaBubbleOrWater(world, gridCol, gridRow)) {
+                OnDamaged(world, 0.05f * maxHp);
+                if (!alive) return;
             }
         }
-        CardBase::OnStep(world);
+        if (!StepCardStatusAndCheckCanAct(*this, world)) return;
+
+        if (!HasCurryTarget(world)) {
+            attackTimer = 0;
+            shotMask_ = 0;
+            state = CardState::Idle;
+            return;
+        }
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 21 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 240);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            shotMask_ = 0;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if ((shotMask_ & 1) == 0 && attackTimer >= curCycle - 30) {
+                shotMask_ |= 1;
+                LaunchShell(world);
+            }
+            if ((shotMask_ & 2) == 0 && attackTimer >= curCycle - 15) {
+                shotMask_ |= 2;
+                LaunchShell(world);
+            }
+        } else {
+            if ((shotMask_ & 1) == 0) {
+                LaunchShell(world);
+            }
+            if ((shotMask_ & 2) == 0) {
+                LaunchShell(world);
+            }
+            if (shape >= 2) {
+                LaunchShell(world);
+            }
+            attackTimer = 0;
+            shotMask_ = 0;
+            state = CardState::Idle;
+        }
     }
 
     void OnAttack(BattleWorld& world) override {
-        if (!LaunchShell(world)) return;
-        // Shape 0/1: 2 shells per cycle; Shape 2: 3 shells per cycle!
-        burstRemaining_ = (shape >= 2) ? 2 : 1;
-        burstDelay_ = 15;
+        const int totalShells = (shape >= 2) ? 3 : 2;
+        for (int i = 0; i < totalShells; ++i) {
+            if (!LaunchShell(world)) return;
+        }
     }
 
 private:
+    bool HasCurryTarget(BattleWorld& world) const {
+        for (const auto& up : world.GetEnemies()) {
+            const EnemyBase* e = up.get();
+            if (e && e->alive && e->hp > 0.0f && !IsCurryUnhittable(world, *e)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool LaunchShell(BattleWorld& world) {
         const EnemyBase* best = nullptr;
         for (const auto& up : world.GetEnemies()) {
             const EnemyBase* e = up.get();
             if (!e || !e->alive || e->hp <= 0.0f) continue;
-            if (IsCurryUnhittable(*e)) continue;
+            if (IsCurryUnhittable(world, *e)) continue;
             if (!best || e->maxHp > best->maxHp ||
                 (e->maxHp == best->maxHp && e->x < best->x)) {
                 best = e;
@@ -2394,16 +3237,16 @@ private:
         cfg.shape = shape;
         cfg.targetCol = std::clamp(best->gridCol, 0, std::max(0, world.GetCols() - 1));
         cfg.targetRow = std::clamp(best->gridRow, 0, std::max(0, world.GetRows() - 1));
+        // Upstream obj_curry_lobster_cannon/Other_11.gml: (x, drawY - 90); drawY = y + 22 -> y - 68.
         SpawnConfiguredBullet(world, "p4b_bullet_curry_shell",
-                              x, y - 42.0f, gridRow, atk > 0.0f ? atk : 60.0f,
+                              x, y - 68.0f, gridRow, atk > 0.0f ? atk : 60.0f,
                               DamageType::Lobbed, cfg);
         BattleEventBus::Instance().EmitSfx("snd_throw", 0.70f);
         return true;
     }
 
     int drownTimer_ = 0;
-    int burstRemaining_ = 0;
-    int burstDelay_ = 0;
+    int shotMask_ = 0;
 };
 
 // 20. soda_bubble (苏打气泡 / 五彩香皂泡泡)
@@ -2426,6 +3269,11 @@ public:
         spriteName = TieredDamageSprite("spr_soda_bubble", shape, 1, hp, maxHp);
     }
 
+    void OnDamaged(BattleWorld& world, float damage) override {
+        CardBase::OnDamaged(world, damage);
+        spriteName = TieredDamageSprite("spr_soda_bubble", shape, 1, hp, maxHp);
+    }
+
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused()) return;
         CardBase::OnStep(world);
@@ -2439,6 +3287,11 @@ class HorseshoeCrabBreadCard : public CardBase {
 public:
     void OnCreate(BattleWorld& world) override {
         CardBase::OnCreate(world);
+        spriteName = TieredDamageSprite("spr_horseshoe_crab_bread", shape, 1, hp, maxHp);
+    }
+
+    void OnDamaged(BattleWorld& world, float damage) override {
+        CardBase::OnDamaged(world, damage);
         spriteName = TieredDamageSprite("spr_horseshoe_crab_bread", shape, 1, hp, maxHp);
     }
 
@@ -2463,8 +3316,10 @@ public:
                     stoppedDashers_.insert(e->id);
                     e->moveSpeed = std::min(e->moveSpeed, 0.45f);
                     e->moveSpeedModify = std::min(e->moveSpeedModify, 1.0f);
-                    e->stunTimer = std::max(e->stunTimer, 60);
-                    e->isStun = true;
+                    if (!IsFreezeStunImmuneEnemy(*e)) {
+                        e->stunTimer = std::max(e->stunTimer, 60);
+                        e->isStun = true;
+                    }
                     BattleEventBus::Instance().EmitSfx("snd_hit3", 0.75f);
                 }
             }
@@ -2487,29 +3342,61 @@ public:
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!world.IsPaused() && secondBallDelay_ > 0 && !isFrozen && !isMedusaStatue) {
-            --secondBallDelay_;
-            if (secondBallDelay_ == 0) {
+        if (world.IsPaused()) return;
+        if (!StepCardStatusAndCheckCanAct(*this, world)) return;
+
+        if (FindBestTarget(world) == nullptr) {
+            attackTimer = 0;
+            shotMask_ = 0;
+            state = CardState::Idle;
+            return;
+        }
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 9 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 150);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            shotMask_ = 0;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if ((shotMask_ & 1) == 0 && attackTimer >= curCycle - 30) {
+                shotMask_ |= 1;
                 LobTrackingSugarBall(world);
             }
+            if (shape >= 2 && (shotMask_ & 2) == 0 && attackTimer >= curCycle - 20) {
+                shotMask_ |= 2;
+                LobTrackingSugarBall(world);
+            }
+        } else {
+            if ((shotMask_ & 1) == 0) {
+                LobTrackingSugarBall(world);
+            }
+            if (shape >= 2 && (shotMask_ & 2) == 0) {
+                LobTrackingSugarBall(world);
+            }
+            attackTimer = 0;
+            shotMask_ = 0;
+            state = CardState::Idle;
         }
-        CardBase::OnStep(world);
     }
 
     void OnAttack(BattleWorld& world) override {
         if (!LobTrackingSugarBall(world)) return;
         if (shape >= 2) {
-            secondBallDelay_ = 10;
+            LobTrackingSugarBall(world);
         }
     }
 
 private:
-    bool LobTrackingSugarBall(BattleWorld& world) {
+    EnemyBase* FindBestTarget(BattleWorld& world) const {
         EnemyBase* best = nullptr;
         int minColDist = 9999;
         for (const auto& up : world.GetEnemies()) {
             EnemyBase* e = up.get();
             if (!e || !e->alive || e->hp <= 0.0f) continue;
+            if (!CanHitThrow(world, *e)) continue;
             if (std::abs(e->gridRow - gridRow) <= 1 && e->gridCol >= gridCol) {
                 const int d = e->gridCol - gridCol;
                 if (d < minColDist || (d == minColDist && best && e->x < best->x)) {
@@ -2518,6 +3405,11 @@ private:
                 }
             }
         }
+        return best;
+    }
+
+    bool LobTrackingSugarBall(BattleWorld& world) {
+        EnemyBase* best = FindBestTarget(world);
         if (!best) return false;
 
         const float dist = std::max(80.0f, best->x - x);
@@ -2529,14 +3421,15 @@ private:
         cfg.targetRow = best->gridRow;
         cfg.targetX = predictedX;
         cfg.targetEnemyId = best->id;
+        // Upstream obj_sugar_ball_pult/Other_11.gml: (x - 40, drawY - 125); drawY = y + 22 -> y - 103.
         SpawnConfiguredBullet(world, "p4b_bullet_sugar_ball",
-                              x - 20.0f, y - 48.0f, best->gridRow,
+                              x - 40.0f, y - 103.0f, best->gridRow,
                               atk > 0.0f ? atk : 55.0f, DamageType::Lobbed, cfg);
         BattleEventBus::Instance().EmitSfx("snd_throw", 0.65f);
         return true;
     }
 
-    int secondBallDelay_ = 0;
+    int shotMask_ = 0;
 };
 
 // 23. pizza_oven (迷你披萨炉 / 香脆披萨炉 / 拉丝披萨炉)
@@ -2548,46 +3441,63 @@ public:
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!world.IsPaused() && secondPizzaDelay_ > 0 && !isFrozen && !isMedusaStatue) {
-            --secondPizzaDelay_;
-            if (secondPizzaDelay_ == 0) {
+        if (world.IsPaused()) return;
+        if (!StepCardStatusAndCheckCanAct(*this, world)) return;
+
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 10 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 180);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            shotMask_ = 0;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if ((shotMask_ & 1) == 0 && attackTimer >= curCycle - 20) {
+                shotMask_ |= 1;
                 LaunchPizza(world);
             }
+            if (shape >= 2 && (shotMask_ & 2) == 0 && attackTimer >= curCycle - 5) {
+                shotMask_ |= 2;
+                LaunchPizza(world);
+            }
+        } else {
+            if ((shotMask_ & 1) == 0) {
+                LaunchPizza(world);
+            }
+            if (shape >= 2 && (shotMask_ & 2) == 0) {
+                LaunchPizza(world);
+            }
+            attackTimer = 0;
+            shotMask_ = 0;
+            state = CardState::Idle;
         }
-        CardBase::OnStep(world);
     }
 
     void OnAttack(BattleWorld& world) override {
-        if (!LaunchPizza(world)) return;
+        // Upstream obj_pizza_oven/Step_0.gml & Other_11.gml: fires unconditionally every cycle
+        // toward column 9 (col 8 + 60px), dealing 15x atk contact damage while >200px before target_x.
+        LaunchPizza(world);
         if (shape >= 2) {
-            secondPizzaDelay_ = 15;
+            LaunchPizza(world);
         }
     }
 
 private:
-    bool LaunchPizza(BattleWorld& world) {
-        EnemyBase* rearmost = nullptr;
-        for (const auto& up : world.GetEnemies()) {
-            EnemyBase* e = up.get();
-            if (!e || !e->alive || e->hp <= 0.0f || e->gridRow != gridRow) continue;
-            if (e->x >= x - 20.0f && (!rearmost || e->x > rearmost->x)) {
-                rearmost = e;
-            }
-        }
-        if (!rearmost) return false;
-
+    void LaunchPizza(BattleWorld& world) {
+        const int col9 = std::min(8, std::max(0, world.GetCols() - 1));
         PendingBulletInit cfg{};
         cfg.shape = shape;
-        cfg.targetX = rearmost->x;
-        cfg.targetEnemyId = rearmost->id;
+        cfg.targetX = world.GridToWorld(col9, gridRow).x + 60.0f;
+        cfg.targetEnemyId = kInvalidEntityId;
+        // Upstream obj_pizza_oven/Other_11.gml: (x + 40, drawY - 70); drawY = y + 22 -> y - 48.
         SpawnConfiguredBullet(world, "p4b_bullet_pizza",
-                              x + 32.0f, y - 24.0f, gridRow,
+                              x + 40.0f, y - 48.0f, gridRow,
                               atk > 0.0f ? atk : 5.0f, DamageType::Pierce, cfg);
-        BattleEventBus::Instance().EmitSfx("snd_throw", 0.60f);
-        return true;
     }
 
-    int secondPizzaDelay_ = 0;
+    int shotMask_ = 0;
 };
 
 // 24. fruit_tart (美味水果塔 / 风车水果塔 / 巧克力水果塔)
@@ -2605,21 +3515,10 @@ public:
         CardBase::OnStep(world);
         if (!alive || hp <= 0.0f) return;
 
-        // Buff all eligible lobbed pult bullets across DeliciousCards, Phase4CardsA & Phase4CardsB!
+        // Buff only bullets that explicitly opted into usesAtkBonus = true in OnCreate.
         for (const auto& up : world.GetBullets()) {
             BulletBase* b = up.get();
-            if (!b || !b->alive || b->atkModified) continue;
-            const bool isExempt = (b->bulletId == "stinkytofupult_bullet_effect" ||
-                                   b->bulletId == "stinky_tofu_effect" ||
-                                   b->bulletId == "stinky_tofu_poison" ||
-                                   b->bulletId == "p4b_bullet_pan_bun" ||
-                                   b->bulletId == "p4b_bullet_pan_sizzle" ||
-                                   b->bulletId == "p4b_bullet_curry_shell");
-            if (isExempt) continue;
-            if (!b->usesAtkBonus && b->damageType != DamageType::Lobbed) {
-                continue;
-            }
-            b->usesAtkBonus = true;
+            if (!b || !b->alive || b->atkModified || !b->usesAtkBonus) continue;
             ApplyFruitTartBonusIfEligible(world, *b);
         }
     }
@@ -2675,7 +3574,7 @@ private:
                 const int r = gridRow + dr;
                 if (world.IsInsideGrid(c, r)) {
                     const WorldPos p = world.GridToWorld(c, r);
-                    BattleEventBus::Instance().EmitVfx("spr_rabbit_lantern_effect", p.x, p.y, 1.6f, 28);
+                    BattleEventBus::Instance().EmitVfx("spr_rabbit_lantern_effect", p.x, p.y, 1.6f, 30);
                 }
             }
         }
@@ -2721,7 +3620,7 @@ public:
             }
             BattleEventBus::Instance().EmitVfx(
                 ShapeSuffixSprite("spr_delicacy_firework_explode", shape, 2),
-                x, y, (shape >= 2) ? 2.2f : 1.9f, 28);
+                x, y, (shape >= 2) ? 2.2f : 1.9f, (shape >= 2) ? 116 : 92);
             BattleEventBus::Instance().EmitSfx("snd_coke_bomb_explode", 0.95f);
             alive = false;
         }
@@ -2741,7 +3640,9 @@ public:
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused()) return;
+        if (!StepCardStatusAndCheckCanAct(*this, world)) return;
         // Upstream Step_0.gml: instant puncture against heavy vehicles & tires!
+        bool hasEnemy = false;
         for (const auto& up : world.GetEnemies()) {
             EnemyBase* e = up.get();
             if (!e || !e->alive || e->hp <= 0.0f || e->gridRow != gridRow) continue;
@@ -2763,8 +3664,38 @@ public:
                     e->state = EnemyState::Dig;
                 }
             }
+            if (CanHitNormal(world, *e) && std::fabs(e->x - x) <= 72.0f) {
+                hasEnemy = true;
+            }
         }
-        CardBase::OnStep(world);
+        if (!hasEnemy) {
+            attackTimer = 0;
+            stabbed_ = false;
+            state = CardState::Idle;
+            return;
+        }
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 6 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 72);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            stabbed_ = false;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if (!stabbed_ && attackTimer >= curCycle - 15) {
+                stabbed_ = true;
+                OnAttack(world);
+            }
+        } else {
+            if (!stabbed_) {
+                OnAttack(world);
+            }
+            attackTimer = 0;
+            stabbed_ = false;
+            state = CardState::Idle;
+        }
     }
 
     void OnAttack(BattleWorld& world) override {
@@ -2775,13 +3706,13 @@ public:
         for (const auto& up : world.GetEnemies()) {
             EnemyBase* e = up.get();
             if (!e || !e->alive || e->hp <= 0.0f || e->gridRow != gridRow) continue;
-            if (e->feature == TargetFeature::Air) continue;
+            if (!CanHitNormal(world, *e)) continue;
             if (std::fabs(e->x - x) <= 72.0f) {
                 e->OnTakeDamage(world, dmg, DamageType::Lobbed);
-                if (procStun && !e->isBoss && e->stunTimer < 180) {
+                if (procStun && !IsFreezeStunImmuneEnemy(*e) && e->stunTimer < 180) {
                     e->stunTimer = 180;
                     e->isStun = true;
-                    BattleEventBus::Instance().EmitVfx("spr_mouse_stun", e->x, e->y - 36.0f, 1.5f, 30);
+                    BattleEventBus::Instance().EmitVfx("spr_mouse_stun", e->x, e->y - 36.0f, 1.5f, 35);
                 }
                 hitAny = true;
             }
@@ -2797,6 +3728,8 @@ private:
                eid == "landmine_vehicle_mouse" || eid == "hazelnut_cannon_mouse" ||
                eid == "snail_mouse" || eid == "trojan_horse";
     }
+
+    bool stabbed_ = false;
 };
 
 // 28. nut_frier (坚果爆炒机 / 橡子搅拌机 / 松塔爆破机)
@@ -2808,42 +3741,76 @@ public:
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!world.IsPaused() && secondFanDelay_ > 0 && !isFrozen && !isMedusaStatue) {
-            --secondFanDelay_;
-            if (secondFanDelay_ == 0) {
+        if (world.IsPaused()) return;
+        if (!StepCardStatusAndCheckCanAct(*this, world)) return;
+
+        if (!HasForwardTarget(world)) {
+            attackTimer = 0;
+            shotMask_ = 0;
+            state = CardState::Idle;
+            return;
+        }
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 8 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 90);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            shotMask_ = 0;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if ((shotMask_ & 1) == 0 && attackTimer >= curCycle - 3 * effFlash) {
+                shotMask_ |= 1;
                 FireFiveWayFan(world);
             }
+            if (shape >= 2 && (shotMask_ & 2) == 0 && attackTimer >= curCycle - 2 * effFlash) {
+                shotMask_ |= 2;
+                FireFiveWayFan(world);
+            }
+        } else {
+            if ((shotMask_ & 1) == 0) {
+                FireFiveWayFan(world);
+            }
+            if (shape >= 2 && (shotMask_ & 2) == 0) {
+                FireFiveWayFan(world);
+            }
+            attackTimer = 0;
+            shotMask_ = 0;
+            state = CardState::Idle;
         }
-        CardBase::OnStep(world);
     }
 
     void OnAttack(BattleWorld& world) override {
-        bool hasEnemy = false;
-        for (const auto& up : world.GetEnemies()) {
-            const EnemyBase* e = up.get();
-            if (!e || !e->alive || e->hp <= 0.0f || e->feature == TargetFeature::Air) continue;
-            if (e->gridCol >= gridCol) {
-                hasEnemy = true;
-                break;
-            }
-        }
-        if (!hasEnemy) return;
+        if (!HasForwardTarget(world)) return;
 
         FireFiveWayFan(world);
         if (shape >= 2) {
-            secondFanDelay_ = 10;
+            FireFiveWayFan(world);
         }
     }
 
 private:
+    bool HasForwardTarget(BattleWorld& world) const {
+        for (const auto& up : world.GetEnemies()) {
+            const EnemyBase* e = up.get();
+            if (!e || !e->alive || e->hp <= 0.0f || !CanHitNormal(world, *e)) continue;
+            if (e->gridCol >= gridCol) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void FireFiveWayFan(BattleWorld& world) {
         struct FanRay { float oy; float vx; float vy; bool sameRowOnly; };
+        // Upstream obj_nut_frier/Other_11.gml: x + 40, drawY + (-65, -95, -95, -45, -45); drawY = y + 22.
         static constexpr std::array<FanRay, 5> kFan{{
-            {-18.0f, 8.0f,  0.0f, true},
-            {-32.0f, 6.0f, -2.5f, false},
-            {-32.0f, 4.0f, -4.0f, false},
-            {-12.0f, 6.0f,  2.5f, false},
-            {-12.0f, 4.0f,  4.0f, false},
+            {-43.0f, 8.0f,  0.0f, true},
+            {-73.0f, 6.0f, -2.5f, false},
+            {-73.0f, 4.0f, -4.0f, false},
+            {-23.0f, 6.0f,  2.5f, false},
+            {-23.0f, 4.0f,  4.0f, false},
         }};
         const float dmg = (atk > 0.0f) ? atk : 7.0f;
         for (const auto& r : kFan) {
@@ -2853,12 +3820,12 @@ private:
             cfg.vy = r.vy;
             cfg.rowRestricted = r.sameRowOnly;
             SpawnConfiguredBullet(world, "p4b_bullet_nut",
-                                  x + 34.0f, y + r.oy, gridRow, dmg, DamageType::Normal, cfg);
+                                  x + 40.0f, y + r.oy, gridRow, dmg, DamageType::Normal, cfg);
         }
         BattleEventBus::Instance().EmitSfx("snd_shot", 0.65f);
     }
 
-    int secondFanDelay_ = 0;
+    int shotMask_ = 0;
 };
 
 // 29. roast_lizard_pult (烤蜥蜴投手 / 坚果蜥蜴投手 / 花椒蜥蜴投手)
@@ -2870,24 +3837,66 @@ public:
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!world.IsPaused() && followUpDelay_ > 0 && !isFrozen && !isMedusaStatue) {
-            --followUpDelay_;
-            if (followUpDelay_ == 0) {
-                // Shape 1 fires +1 center shot (4 total); Shape 2 fires +3 shots (6 total)!
+        if (world.IsPaused()) return;
+        if (!StepCardStatusAndCheckCanAct(*this, world)) return;
+
+        if (!HasThreeLaneTarget(world)) {
+            attackTimer = 0;
+            shotMask_ = 0;
+            state = CardState::Idle;
+            return;
+        }
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 9 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 120);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            shotMask_ = 0;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if ((shotMask_ & 1) == 0 && attackTimer >= curCycle - 15) {
+                shotMask_ |= 1;
+                LobThreeLaneVolley(world, false);
+            }
+            if (shape >= 1 && (shotMask_ & 2) == 0 && attackTimer >= curCycle - 5) {
+                shotMask_ |= 2;
                 LobThreeLaneVolley(world, shape == 1);
             }
+        } else {
+            if ((shotMask_ & 1) == 0) {
+                LobThreeLaneVolley(world, false);
+            }
+            if (shape >= 1 && (shotMask_ & 2) == 0) {
+                LobThreeLaneVolley(world, shape == 1);
+            }
+            attackTimer = 0;
+            shotMask_ = 0;
+            state = CardState::Idle;
         }
-        CardBase::OnStep(world);
     }
 
     void OnAttack(BattleWorld& world) override {
         if (!LobThreeLaneVolley(world, false)) return;
         if (shape >= 1) {
-            followUpDelay_ = 10;
+            LobThreeLaneVolley(world, shape == 1);
         }
     }
 
 private:
+    bool HasThreeLaneTarget(BattleWorld& world) const {
+        for (const auto& up : world.GetEnemies()) {
+            const EnemyBase* e = up.get();
+            if (!e || !e->alive || e->hp <= 0.0f) continue;
+            if (!CanHitThrow(world, *e)) continue;
+            if (std::abs(e->gridRow - gridRow) <= 1 && e->gridCol >= gridCol) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool LobThreeLaneVolley(BattleWorld& world, bool centerOnly) {
         std::array<EnemyBase*, 3> laneTargets{nullptr, nullptr, nullptr};
         std::array<int, 3> minDist{9999, 9999, 9999};
@@ -2895,6 +3904,7 @@ private:
         for (const auto& up : world.GetEnemies()) {
             EnemyBase* e = up.get();
             if (!e || !e->alive || e->hp <= 0.0f) continue;
+            if (!CanHitThrow(world, *e)) continue;
             if (std::abs(e->gridRow - gridRow) <= 1 && e->gridCol >= gridCol) {
                 const int slot = 1 + (e->gridRow - gridRow);
                 const int d = e->gridCol - gridCol;
@@ -2941,16 +3951,17 @@ private:
             cfg.targetRow = dstRow;
             cfg.targetX = predX;
             cfg.targetEnemyId = tid;
+            // Upstream obj_roast_lizard_pult/Other_11.gml: (x - 40 + x_offset, drawY - 110 + rowOff * 116).
             SpawnConfiguredBullet(world, "p4b_bullet_lizard",
-                                  x - 24.0f + xOff,
-                                  y - 42.0f + static_cast<float>(rowOff) * kGridCellSizeY,
+                                  x - 40.0f + xOff,
+                                  y - 88.0f + static_cast<float>(rowOff) * kGridCellSizeY,
                                   dstRow, dmg, DamageType::Lobbed, cfg);
         }
         BattleEventBus::Instance().EmitSfx("snd_throw", 0.65f);
         return true;
     }
 
-    int followUpDelay_ = 0;
+    int shotMask_ = 0;
 };
 
 // 30. cactus_sashimi (仙人掌刺身 / 仙人球刺身 / 仙人掌花刺身)
@@ -2962,45 +3973,79 @@ public:
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!world.IsPaused() && secondSpineVolleyDelay_ > 0 && !isFrozen && !isMedusaStatue) {
-            --secondSpineVolleyDelay_;
-            if (secondSpineVolleyDelay_ == 0) {
+        if (world.IsPaused()) return;
+        if (!StepCardStatusAndCheckCanAct(*this, world)) return;
+
+        if (!HasSpineTarget(world)) {
+            attackTimer = 0;
+            shotMask_ = 0;
+            state = CardState::Idle;
+            return;
+        }
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 9 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 90);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            shotMask_ = 0;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+            if ((shotMask_ & 1) == 0 && attackTimer >= curCycle - 20) {
+                shotMask_ |= 1;
                 FireSpineVolley(world);
             }
+            if (shape >= 2 && (shotMask_ & 2) == 0 && attackTimer >= curCycle - 10) {
+                shotMask_ |= 2;
+                FireSpineVolley(world);
+            }
+        } else {
+            if ((shotMask_ & 1) == 0) {
+                FireSpineVolley(world);
+            }
+            if (shape >= 2 && (shotMask_ & 2) == 0) {
+                FireSpineVolley(world);
+            }
+            attackTimer = 0;
+            shotMask_ = 0;
+            state = CardState::Idle;
         }
-        CardBase::OnStep(world);
     }
 
     void OnAttack(BattleWorld& world) override {
-        bool hasEnemy = false;
-        for (const auto& up : world.GetEnemies()) {
-            const EnemyBase* e = up.get();
-            if (!e || !e->alive || e->hp <= 0.0f || e->feature == TargetFeature::Air) continue;
-            if ((std::abs(e->gridRow - gridRow) <= 1 && e->gridCol >= gridCol) ||
-                e->gridRow == gridRow) {
-                hasEnemy = true;
-                break;
-            }
-        }
-        if (!hasEnemy) return;
+        if (!HasSpineTarget(world)) return;
 
         FireSpineVolley(world);
         if (shape >= 2) {
-            secondSpineVolleyDelay_ = 10;
+            FireSpineVolley(world);
         }
     }
 
 private:
+    bool HasSpineTarget(BattleWorld& world) const {
+        for (const auto& up : world.GetEnemies()) {
+            const EnemyBase* e = up.get();
+            if (!e || !e->alive || e->hp <= 0.0f || !CanHitNormal(world, *e)) continue;
+            if ((std::abs(e->gridRow - gridRow) <= 1 && e->gridCol >= gridCol) ||
+                e->gridRow == gridRow) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void FireSpineVolley(BattleWorld& world) {
         const float dmg = (atk > 0.0f) ? atk : 10.0f;
-        const float midY = y - 16.0f;
+        // Upstream obj_cactus_sashimi/Other_11.gml: middle_y = drawY - 75 -> y - 53; x +- 40 (-80 at shape 1).
+        const float midY = y - 53.0f;
 
         // 1. Forward middle
         PendingBulletInit midCfg{};
         midCfg.shape = shape;
         midCfg.vx = 8.0f;
         midCfg.targetRow = gridRow;
-        SpawnConfiguredBullet(world, "p4b_bullet_cactus", x + 34.0f, midY, gridRow, dmg,
+        SpawnConfiguredBullet(world, "p4b_bullet_cactus", x + 40.0f, midY, gridRow, dmg,
                               DamageType::Normal, midCfg);
 
         // 2. Rearward left
@@ -3008,7 +4053,7 @@ private:
         backCfg.shape = shape;
         backCfg.vx = -8.0f;
         backCfg.targetRow = gridRow;
-        SpawnConfiguredBullet(world, "p4b_bullet_cactus", x - 34.0f, midY, gridRow, dmg,
+        SpawnConfiguredBullet(world, "p4b_bullet_cactus", x - 40.0f, midY, gridRow, dmg,
                               DamageType::Normal, backCfg);
 
         // 3. Forward upper row (clamps to gridRow with -20px stagger if at row 0)
@@ -3017,7 +4062,7 @@ private:
         upCfg.vx = 8.0f;
         upCfg.targetRow = (gridRow > 0) ? (gridRow - 1) : gridRow;
         SpawnConfiguredBullet(world, "p4b_bullet_cactus",
-                              x + ((gridRow > 0) ? 34.0f : 14.0f), midY, gridRow, dmg,
+                              x + ((gridRow > 0) ? 40.0f : 20.0f), midY, gridRow, dmg,
                               DamageType::Normal, upCfg);
 
         // 4. Forward lower row (clamps to gridRow with -20px stagger if at bottom row)
@@ -3027,19 +4072,19 @@ private:
         dnCfg.vx = 8.0f;
         dnCfg.targetRow = hasLower ? (gridRow + 1) : gridRow;
         SpawnConfiguredBullet(world, "p4b_bullet_cactus",
-                              x + (hasLower ? 34.0f : 14.0f), midY, gridRow, dmg,
+                              x + (hasLower ? 40.0f : 20.0f), midY, gridRow, dmg,
                               DamageType::Normal, dnCfg);
 
         // 5. Shape 1 fires a double rearward spine!
         if (shape == 1) {
-            SpawnConfiguredBullet(world, "p4b_bullet_cactus", x - 68.0f, midY, gridRow, dmg,
+            SpawnConfiguredBullet(world, "p4b_bullet_cactus", x - 80.0f, midY, gridRow, dmg,
                                   DamageType::Normal, backCfg);
         }
 
         BattleEventBus::Instance().EmitSfx("snd_shot", 0.65f);
     }
 
-    int secondSpineVolleyDelay_ = 0;
+    int shotMask_ = 0;
 };
 
 // 31. parsnip_salad (防风草沙拉 / 蛋黄酱防风草 - 5x5 wind guard + 3x3/5x5 maxHp & heal!)
@@ -3052,16 +4097,29 @@ public:
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused()) return;
-        CardBase::OnStep(world);
-        if (!alive || hp <= 0.0f || isFrozen || isMedusaStatue || state == CardState::Sleep) {
+        const bool canAct = StepCardStatusAndCheckCanAct(*this, world);
+        if (!alive || hp <= 0.0f || !canAct) {
             return;
         }
         SyncMaxHpAura(world);
+        const int effFlash = isSlowdown ? 10 : 5;
+        const int windup = 13 * effFlash;
+        const int curCycle = std::max(windup + 1, cycle > 0 ? cycle : 180);
+        if (attackTimer < curCycle - windup) {
+            ++attackTimer;
+            state = CardState::Idle;
+        } else if (attackTimer < curCycle) {
+            ++attackTimer;
+            state = CardState::Attack;
+        } else {
+            OnAttack(world);
+            attackTimer = 0;
+            state = CardState::Idle;
+        }
     }
 
     void OnAttack(BattleWorld& world) override {
         const int boostRad = (shape < 1) ? 1 : 2;
-        bool healedAny = false;
         for (const auto& up : world.GetCards()) {
             CardBase* c = up.get();
             if (!c || !c->alive || c->id == id) continue;
@@ -3069,13 +4127,9 @@ public:
                 std::abs(c->gridCol - gridCol) <= boostRad) {
                 if (c->hp < c->maxHp) {
                     c->hp = std::min(c->maxHp, c->hp + 10.0f);
-                    BattleEventBus::Instance().EmitVfx("spr_card_heal_effect", c->x, c->y, 1.5f, 20);
-                    healedAny = true;
+                    BattleEventBus::Instance().EmitVfx("spr_card_heal_effect", c->x, c->y + 30.0f, 1.5f, 50);
                 }
             }
-        }
-        if (healedAny) {
-            BattleEventBus::Instance().EmitVfx("spr_parsnip_salad_effect", x, y, 1.7f, 22);
         }
     }
 

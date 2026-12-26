@@ -4,6 +4,7 @@
 #include "game/core/BattleEventBus.h"
 #include "game/core/BattleWorld.h"
 #include "game/core/BehaviorRegistry.h"
+#include "game/systems/SpriteAnimSystem.h"
 
 #include <algorithm>
 #include <cmath>
@@ -29,6 +30,17 @@ bool IsWaterCell(const BattleWorld& world, int col, int row) {
     return cell != nullptr && cell->terrain == TerrainType::Water;
 }
 
+void TickCustomActionStatuses(const BattleWorld& world, EnemyBase& e) {
+    const GridCoord gc = world.WorldToGrid(e.x, e.y);
+    e.gridCol = gc.col;
+    e.gridRow = gc.row;
+    if (e.iceTimer > 0) { --e.iceTimer; e.isSlowdown = true; } else { e.isSlowdown = false; }
+    if (e.frozenTimer > 0) { --e.frozenTimer; e.isFrozen = true; } else { e.isFrozen = false; }
+    if (e.stunTimer > 0) { --e.stunTimer; e.isStun = true; } else { e.isStun = false; }
+    if (e.scareTimer > 0) { --e.scareTimer; e.isScare = true; } else { e.isScare = false; }
+    if (e.flashValue > 0.0f) e.flashValue = std::max(0.0f, e.flashValue - 10.0f);
+}
+
 bool IsRowWater(const BattleWorld& world, int row) {
     const int cols = world.GetCols();
     for (int c = 0; c < cols; ++c) {
@@ -37,12 +49,6 @@ bool IsRowWater(const BattleWorld& world, int row) {
         }
     }
     return false;
-}
-
-bool IsTallBlockerCard(const CardBase& card) {
-    return card.cardId == "chocolate_bread" ||
-           card.cardId == "pineapple_explosive_bread" ||
-           card.cardId == "horseshoe_crab_bread";
 }
 
 bool IsWallDefenseCard(const CardBase& card) {
@@ -85,7 +91,8 @@ std::vector<EntityId> CollectAllNonBaseCards(BattleWorld& world) {
 }
 
 // ============================================================================
-// 1. StandardLandMouse: normal_mouse, cucumber_normal_mouse, minion_mouse
+// 1. StandardLandMouse: normal_mouse, cucumber_normal_mouse, minion_mouse,
+//                       warrior_minion_mouse, naruto_minion_mouse
 // ============================================================================
 class StandardLandMouse : public EnemyBase {
 public:
@@ -109,19 +116,39 @@ public:
         }
         if (!summonSpr_.empty()) {
             spriteName = summonSpr_;
-            summonAnimTicks_ = 24;
+            state = EnemyState::Acting;
+            summonAnimTicks_ = 0;
+            summoning_ = true;
         } else {
             spriteName = baseSpr_;
+            summoning_ = false;
         }
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!alive) return;
-        if (!world.IsPaused() && summonAnimTicks_ > 0) {
-            --summonAnimTicks_;
-            if (summonAnimTicks_ == 0) {
+        if (!alive || world.IsPaused()) return;
+        if (summoning_) {
+            if (hp <= 0.0f) {
+                summoning_ = false;
                 spriteName = baseSpr_;
+                EnemyBase::OnStep(world);
+                return;
             }
+            state = EnemyState::Acting;
+            spriteName = summonSpr_;
+            EnemyBase::OnStep(world);
+            if (!alive || hp <= 0.0f || isFrozen || isStun || isScare) {
+                return;
+            }
+            ++summonAnimTicks_;
+            if (summonAnimTicks_ >= 10 * (isSlowdown ? 10 : 5)) {
+                summoning_ = false;
+                summonAnimTicks_ = 0;
+                spriteName = baseSpr_;
+                state = EnemyState::Normal;
+                timer = 0;
+            }
+            return;
         }
         EnemyBase::OnStep(world);
     }
@@ -133,6 +160,7 @@ private:
     float baseHp_ = 100.0f;
     float baseSpeed_ = 0.30f;
     int summonAnimTicks_ = 0;
+    bool summoning_ = false;
 };
 
 // ============================================================================
@@ -219,12 +247,14 @@ public:
             const bool nowWater = gc.valid && IsWaterCell(world, gc.col, gc.row);
             if (nowWater != inWater_) {
                 inWater_ = nowWater;
-                transitionTicks_ = 30;
+                transitionTicks_ = isSlowdown ? 60 : 30;
                 spriteName = enterSpr_;
                 BattleEventBus::Instance().EmitSfx("snd_enter_water", 0.7f);
-                BattleEventBus::Instance().EmitVfx("spr_enter_water_effect", x, y + 16.0f, 1.5f, 18);
+                BattleEventBus::Instance().EmitVfx("spr_enter_water_effect", x, y + 16.0f, 1.5f, 20);
             } else if (transitionTicks_ > 0) {
-                --transitionTicks_;
+                if (!isFrozen && !isStun && !isScare) {
+                    --transitionTicks_;
+                }
                 if (transitionTicks_ == 0) {
                     spriteName = inWater_ ? waterSpr_ : landSpr_;
                 }
@@ -261,8 +291,10 @@ private:
 class HelmetLandMouse : public EnemyBase {
 public:
     HelmetLandMouse(const char* idStr, const char* helmetSpr, const char* bareSpr,
-                    float baseTotalHp, float baseHelmetHp, float spd, bool metallic)
+                    float baseTotalHp, float baseHelmetHp, float spd, bool metallic,
+                    const char* dropVfxSpr = nullptr)
         : defaultId_(idStr), helmetSpr_(helmetSpr), bareSpr_(bareSpr),
+          dropVfxSpr_(dropVfxSpr != nullptr ? dropVfxSpr : ""),
           baseTotalHp_(baseTotalHp), baseHelmetHp_(baseHelmetHp),
           baseSpeed_(spd), metallic_(metallic) {
         enemyId = defaultId_;
@@ -290,7 +322,8 @@ public:
             maxHp = hp;
             moveSpeed = baseSpeed_;
         }
-        spriteName = helmetSpr_;
+        armorDropped_ = (helmetHp <= 0.0f);
+        spriteName = armorDropped_ ? bareSpr_ : helmetSpr_;
     }
 
     float OnTakeDamage(BattleWorld& world, float amount, DamageType type) override {
@@ -300,7 +333,7 @@ public:
             if (hadHelmet && helmetHp > 0.0f) {
                 BattleEventBus::Instance().EmitSfx(metallic_ ? "snd_hit3" : "snd_hit2", 0.65f);
             } else if (hadHelmet && helmetHp <= 0.0f) {
-                spriteName = bareSpr_;
+                EmitHelmetDrop(world);
                 BattleEventBus::Instance().EmitSfx("snd_hit1", 0.75f);
             }
         }
@@ -309,18 +342,34 @@ public:
 
     void OnStep(BattleWorld& world) override {
         if (!alive) return;
+        if (helmetHp <= 0.0f && !armorDropped_) {
+            EmitHelmetDrop(world);
+        }
         spriteName = (helmetHp > 0.0f) ? helmetSpr_ : bareSpr_;
         EnemyBase::OnStep(world);
     }
 
 private:
+    void EmitHelmetDrop(const BattleWorld& world) {
+        armorDropped_ = true;
+        spriteName = bareSpr_;
+        if (!dropVfxSpr_.empty()) {
+            SpriteAnimSystem::SpawnArmorDropVisual(
+                dropVfxSpr_, 0, x - 30.0f, y - 135.0f, y - 8.0f,
+                gridRow, false, IsWaterCell(world, gridCol, gridRow),
+                3.8f, -6.5f, 0.8f);
+        }
+    }
+
     std::string defaultId_;
     std::string helmetSpr_;
     std::string bareSpr_;
+    std::string dropVfxSpr_;
     float baseTotalHp_ = 280.0f;
     float baseHelmetHp_ = 180.0f;
     float baseSpeed_ = 0.30f;
     bool metallic_ = false;
+    bool armorDropped_ = false;
 };
 
 // ============================================================================
@@ -349,6 +398,7 @@ public:
             shieldHp = doorShieldHp_;
             shieldMaxHp = doorShieldHp_;
         }
+        armorDropped_ = (shieldHp <= 0.0f);
         spriteName = (shieldHp > 0.0f) ? shieldSpr_ : bareSpr_;
     }
 
@@ -357,22 +407,36 @@ public:
             BattleEventBus::Instance().EmitSfx("snd_hit2", 0.7f);
         }
         const float dealt = EnemyBase::OnTakeDamage(world, amount, type);
+        if (!armorDropped_ && shieldHp <= 0.0f) {
+            EmitShieldDrop(world);
+        }
         spriteName = (shieldHp > 0.0f) ? shieldSpr_ : bareSpr_;
         return dealt;
     }
 
     void OnStep(BattleWorld& world) override {
         if (!alive) return;
+        if (!armorDropped_ && shieldHp <= 0.0f) {
+            EmitShieldDrop(world);
+        }
         spriteName = (shieldHp > 0.0f) ? shieldSpr_ : bareSpr_;
         EnemyBase::OnStep(world);
     }
 
 private:
+    void EmitShieldDrop(const BattleWorld& world) {
+        armorDropped_ = true;
+        SpriteAnimSystem::SpawnArmorDropVisual(
+            "spr_landlady_shield", 0, x - 38.0f, y - 41.0f, y + 4.0f,
+            gridRow, true, IsWaterCell(world, gridCol, gridRow),
+            -4.0f, -2.0f, 0.8f);
+    }
     std::string defaultId_;
     std::string shieldSpr_;
     std::string bareSpr_;
     float bodyHp_ = 100.0f;
     float doorShieldHp_ = 560.0f;
+    bool armorDropped_ = false;
 };
 
 // ============================================================================
@@ -404,24 +468,35 @@ public:
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!alive) return;
-        if (!world.IsPaused() && !enraged_ && shieldHp <= 0.0f && hp > 0.0f) {
+        if (!alive || world.IsPaused()) return;
+        if (!enraged_ && shieldHp <= 0.0f && hp > 0.0f) {
             enraged_ = true;
-            dropTicks_ = 40;
+            dropTicks_ = isSlowdown ? 120 : 60;
+            state = EnemyState::Acting;
             spriteName = "spr_zombie_with_wallnut_drop";
             moveSpeed = 0.90f;
             atkCycle = 18;
             flashValue = 180.0f;
             BattleEventBus::Instance().EmitSfx("snd_hit2", 0.8f);
         }
-        if (!world.IsPaused() && dropTicks_ > 0) {
+        if (dropTicks_ > 0) {
+            if (hp <= 0.0f) {
+                dropTicks_ = 0;
+                spriteName = "spr_zombie_with_wallnut";
+                EnemyBase::OnStep(world);
+                return;
+            }
+            TickCustomActionStatuses(world, *this);
+            if (isFrozen || isStun || isScare) return;
+            state = EnemyState::Acting;
             --dropTicks_;
             if (dropTicks_ == 0) {
+                state = EnemyState::Normal;
                 spriteName = "spr_zombie_with_wallnut";
             }
             return;
         }
-        if (enraged_ && dropTicks_ == 0) {
+        if (enraged_) {
             spriteName = "spr_zombie_with_wallnut";
         }
         EnemyBase::OnStep(world);
@@ -433,7 +508,7 @@ private:
 };
 
 // ============================================================================
-// 7. RepairmanLadderMouse: repairman_mouse (places ladder to vault defense)
+// 7. RepairmanLadderMouse: repairman_mouse (places ladder; climbs via sine arc)
 // ============================================================================
 class RepairmanLadderMouse : public EnemyBase {
 public:
@@ -456,64 +531,95 @@ public:
             shieldMaxHp = 80.0f;
             moveSpeed = 0.60f;
         }
-        spriteName = "spr_repairman_mouse_shield";
+        placed_ = false;
+        placing_ = false;
+        armorDropped_ = (shieldHp <= 0.0f);
+        placeTimer_ = 0;
+        targetLadderCol_ = -1;
+        spriteName = (shieldHp > 0.0f) ? "spr_repairman_mouse_shield" : "spr_repairman_mouse";
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!alive) return;
-        if (!world.IsPaused() && !isFrozen && !isStun) {
-            if (placingTicks_ > 0) {
-                --placingTicks_;
-                if (placingTicks_ == 0 || shieldHp <= 0.0f) {
-                    if (shieldHp > 0.0f) {
-                        if (GridCell* cell = world.GetCellMutable(targetLadderCol_, gridRow)) {
-                            cell->hasLadder = true;
-                        }
-                        x -= kGridCellSizeX * 1.05f;
-                        placed_ = true;
-                        shieldHp = 0.0f;
-                        BattleEventBus::Instance().EmitSfx("snd_place2", 0.8f);
-                    }
-                    moveSpeed = 0.30f;
-                    spriteName = "spr_repairman_mouse";
-                    state = EnemyState::Normal;
-                }
+        if (!alive || world.IsPaused()) return;
+        if (placing_) {
+            if (hp <= 0.0f) {
+                placing_ = false;
+                spriteName = "spr_repairman_mouse";
+                EnemyBase::OnStep(world);
                 return;
             }
-
+            TickCustomActionStatuses(world, *this);
             if (shieldHp <= 0.0f) {
+                placing_ = false;
+                EmitLadderShieldDrop(world);
+                moveSpeed = 0.30f;
+                spriteName = "spr_repairman_mouse";
+                state = EnemyState::Normal;
+                return;
+            }
+            if (isFrozen || isStun || isScare) return;
+            state = EnemyState::Acting;
+            spriteName = "spr_repairman_mouse_place";
+            ++placeTimer_;
+            if (placeTimer_ >= 6 * (isSlowdown ? 12 : 6)) {
+                if (GridCell* cell = world.GetCellMutable(targetLadderCol_, gridRow)) {
+                    cell->hasLadder = true;
+                }
+                placing_ = false;
+                placed_ = true;
+                shieldHp = 0.0f;
+                BattleEventBus::Instance().EmitSfx("snd_place2", 0.8f);
+                moveSpeed = 0.30f;
+                spriteName = "spr_repairman_mouse";
+                state = EnemyState::Normal;
+                targetCardId = kInvalidEntityId;
+                timer = 0;
+            }
+            return;
+        }
+        if (!isFrozen && !isStun && !isScare) {
+            if (shieldHp <= 0.0f) {
+                EmitLadderShieldDrop(world);
                 moveSpeed = 0.30f;
                 spriteName = "spr_repairman_mouse";
             } else {
                 moveSpeed = 0.60f;
                 spriteName = "spr_repairman_mouse_shield";
-                if (!placed_) {
-                    const GridCoord gc = world.WorldToGrid(x - 28.0f, y);
-                    if (gc.valid) {
-                        const GridCell* cell = world.GetCell(gc.col, gridRow);
-                        CardBase* front = world.FindFrontmostCardInCell(gc.col, gridRow);
-                        if (front && front->alive && IsWallDefenseCard(*front)) {
-                            if (cell && cell->hasLadder) {
-                                // Climb existing ladder directly
-                                x -= kGridCellSizeX * 1.05f;
-                            } else {
-                                placingTicks_ = 30;
-                                targetLadderCol_ = gc.col;
-                                spriteName = "spr_repairman_mouse_place";
-                                state = EnemyState::Acting;
-                                return;
-                            }
-                        }
-                    }
-                }
             }
         }
         EnemyBase::OnStep(world);
+        if (!alive || hp <= 0.0f || isFrozen || isStun || isScare) return;
+        if (!placed_ && shieldHp > 0.0f && state == EnemyState::Attack) {
+            CardBase* target = world.FindCard(targetCardId);
+            if (target != nullptr && target->alive && IsWallDefenseCard(*target)) {
+                const GridCell* cell = world.GetCell(target->gridCol, target->gridRow);
+                if (cell != nullptr && !cell->hasLadder) {
+                    placing_ = true;
+                    placeTimer_ = 0;
+                    targetLadderCol_ = target->gridCol;
+                    spriteName = "spr_repairman_mouse_place";
+                    state = EnemyState::Acting;
+                    timer = 0;
+                }
+            }
+        }
     }
 
 private:
+    void EmitLadderShieldDrop(const BattleWorld& world) {
+        if (!placed_ && !armorDropped_) {
+            armorDropped_ = true;
+            SpriteAnimSystem::SpawnArmorDropVisual(
+                "spr_ladder_shield", 0, x - 38.0f, y - 41.0f, y + 4.0f,
+                gridRow, true, IsWaterCell(world, gridCol, gridRow),
+                -4.0f, -2.0f, 0.8f);
+        }
+    }
+
     bool placed_ = false;
-    int placingTicks_ = 0;
+    bool placing_ = false;
+    bool armorDropped_ = false;
+    int placeTimer_ = 0;
     int targetLadderCol_ = -1;
 };
 
@@ -598,28 +704,34 @@ public:
             inWater_ = gc.valid && IsWaterCell(world, gc.col, gc.row);
             spriteName = ComposeSprite(inWater_, false);
         }
+        armorDropped_ = (spec_.helmetHp <= 0.0f && spec_.shieldHp <= 0.0f);
     }
 
     float OnTakeDamage(BattleWorld& world, float amount, DamageType type) override {
         if (type == DamageType::Normal && shieldHp > 0.0f) {
             BattleEventBus::Instance().EmitSfx("snd_hit2", 0.7f);
         }
-        return EnemyBase::OnTakeDamage(world, amount, type);
+        const float dealt = EnemyBase::OnTakeDamage(world, amount, type);
+        CheckArmorDrop();
+        return dealt;
     }
 
     void OnStep(BattleWorld& world) override {
         if (!alive) return;
         if (!world.IsPaused()) {
+            CheckArmorDrop();
             const GridCoord gc = world.WorldToGrid(x, y);
             const bool nowWater = gc.valid && IsWaterCell(world, gc.col, gc.row);
             if (!spec_.ambushSpawn && nowWater != inWater_) {
                 inWater_ = nowWater;
-                transitionTicks_ = 32;
+                transitionTicks_ = isSlowdown ? 64 : 32;
                 spriteName = ComposeSprite(inWater_, true);
                 BattleEventBus::Instance().EmitSfx("snd_enter_water", 0.7f);
-                BattleEventBus::Instance().EmitVfx("spr_enter_water_effect", x, y + 16.0f, 1.5f, 18);
+                BattleEventBus::Instance().EmitVfx("spr_enter_water_effect", x, y + 16.0f, 1.5f, 20);
             } else if (transitionTicks_ > 0) {
-                --transitionTicks_;
+                if (!isFrozen && !isStun && !isScare) {
+                    --transitionTicks_;
+                }
                 if (transitionTicks_ == 0) {
                     spriteName = ComposeSprite(inWater_, false);
                 }
@@ -632,6 +744,38 @@ public:
     }
 
 private:
+    void CheckArmorDrop() {
+        if (armorDropped_) return;
+        const bool helmBroke = (spec_.helmetHp > 0.0f && helmetHp <= 0.0f);
+        const bool shldBroke = (spec_.shieldHp > 0.0f && shieldHp <= 0.0f);
+        if (!helmBroke && !shldBroke) return;
+        armorDropped_ = true;
+        spriteName = ComposeSprite(inWater_, transitionTicks_ > 0);
+        const char* vfx = nullptr;
+        bool isShield = false;
+        if (enemyId == "duck_mouse" || enemyId == "apple_duck_mouse") {
+            vfx = "spr_football_helmet";
+        } else if (enemyId == "tropical_fish_mouse" || enemyId == "egg_tropical_fish_mouse") {
+            vfx = "spr_pan_helmet";
+        } else if (enemyId == "assault_mouse") {
+            vfx = "spr_weed_helmet";
+        } else if (enemyId == "butterfly_mouse") {
+            vfx = "spr_landlady_shield";
+            isShield = true;
+        }
+        if (vfx != nullptr) {
+            SpriteAnimSystem::SpawnArmorDropVisual(
+                vfx, 0,
+                isShield ? (x - 38.0f) : (x - 30.0f),
+                isShield ? (y - 41.0f) : (y - 135.0f),
+                y + (isShield ? 4.0f : -8.0f),
+                gridRow, isShield, inWater_,
+                isShield ? -4.0f : 3.8f,
+                isShield ? -2.0f : -6.5f,
+                0.8f);
+        }
+    }
+
     std::string ComposeSprite(bool inWater, bool entering) const {
         const std::string p(spec_.basePrefix);
         const bool hasHelm = (helmetHp > 0.0f);
@@ -658,27 +802,27 @@ private:
 
     AmphibiousSpec spec_;
     bool inWater_ = false;
+    bool armorDropped_ = false;
     int transitionTicks_ = 0;
 };
 
 // ============================================================================
-// 9. Phase4VaultingMouse: tangerine_skateboard_mouse, orange_prince_mouse,
-//                         soar_mouse, jet_mouse
+// 9a. SkipSkateboardMouse: tangerine_skateboard_mouse (obj_skip_mouse_parent)
+//     11-frame spr_tangerine_skateboard_mouse_skate Acting jump (66/132 ticks,
+//     1.8 px/tick), blocked by chocolate_bread / pineapple_explosive_bread.
 // ============================================================================
-class Phase4VaultingMouse : public EnemyBase {
+class SkipSkateboardMouse : public EnemyBase {
 public:
-    Phase4VaultingMouse(const char* idStr, const char* activeSpr, const char* postSpr,
-                        float baseHp, float fastSpeed, float postSpeed,
-                        bool repeatable, bool aquatic)
-        : defaultId_(idStr), activeSpr_(activeSpr), postSpr_(postSpr),
-          baseHp_(baseHp), fastSpeed_(fastSpeed), postSpeed_(postSpeed),
-          repeatable_(repeatable), aquatic_(aquatic) {
+    SkipSkateboardMouse(const char* idStr, const char* skateSpr, const char* walkSpr,
+                        float baseHp, int attackAnim)
+        : defaultId_(idStr), skateSpr_(skateSpr), walkSpr_(walkSpr),
+          baseHp_(baseHp), attackAnim_(attackAnim) {
         enemyId = defaultId_;
-        spriteName = activeSpr_;
+        spriteName = skateSpr_;
         hp = baseHp_;
         maxHp = baseHp_;
-        moveSpeed = fastSpeed_;
-        feature = aquatic_ ? TargetFeature::Water : TargetFeature::Land;
+        moveSpeed = 0.90f;
+        feature = TargetFeature::Land;
     }
 
     void OnCreate(BattleWorld& world) override {
@@ -686,73 +830,332 @@ public:
         if (world.FindEnemyDef(enemyId) == nullptr) {
             hp = baseHp_;
             maxHp = baseHp_;
-            moveSpeed = fastSpeed_;
-            feature = aquatic_ ? TargetFeature::Water : TargetFeature::Land;
+            feature = TargetFeature::Land;
         }
-        spriteName = activeSpr_;
+        moveSpeed = 0.90f;
+        spriteName = skateSpr_;
+        skipped_ = false;
+        jumpActive_ = false;
+        jumpTimer_ = 0;
+        state = EnemyState::Normal;
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!alive) return;
-        if (!world.IsPaused() && !isFrozen && !isStun && !isScare) {
-            if (aquatic_ && !hasVaulted_) {
-                ++introTicks_;
-                if (introTicks_ == 36) {
-                    spriteName = "spr_orange_prince_mouse_frog";
-                    BattleEventBus::Instance().EmitSfx("snd_enter_water", 0.7f);
-                }
-            }
-            if (vaultCooldown_ > 0) {
-                --vaultCooldown_;
-            }
-            if ((repeatable_ || !hasVaulted_) && vaultCooldown_ == 0) {
-                const GridCoord gc = world.WorldToGrid(x - 24.0f, y);
-                if (gc.valid) {
-                    CardBase* front = world.FindFrontmostCardInCell(gc.col, gridRow);
-                    if (front && front->alive && front->layer != CardLayer::Base) {
-                        if (!repeatable_ && IsTallBlockerCard(*front)) {
-                            // Blocked by tall defense! Loses skateboard/frog without vaulting over.
-                            hasVaulted_ = true;
-                            moveSpeed = postSpeed_;
-                            spriteName = postSpr_;
-                            BattleEventBus::Instance().EmitSfx("snd_hit2", 0.75f);
-                        } else {
-                            x -= kGridCellSizeX * 1.15f;
-                            hasVaulted_ = true;
-                            vaultCooldown_ = repeatable_ ? 36 : 0;
-                            if (!repeatable_) {
-                                moveSpeed = postSpeed_;
-                                spriteName = postSpr_;
-                            }
-                            state = EnemyState::Normal;
-                            targetCardId = kInvalidEntityId;
-                            BattleEventBus::Instance().EmitSfx("snd_card_lift", 0.65f);
-                            return;
-                        }
-                    }
-                }
-            }
-            if (aquatic_ && hasVaulted_) {
-                const GridCoord gc = world.WorldToGrid(x, y);
-                const bool inWater = gc.valid && IsWaterCell(world, gc.col, gc.row);
-                spriteName = inWater ? "spr_orange_prince_mouse" : "spr_orange_prince_mouse_land";
-            }
+        if (!alive || world.IsPaused()) return;
+        if (skipped_ || hp <= 0.0f) {
+            spriteName = walkSpr_;
+            moveSpeed = 0.30f;
         }
         EnemyBase::OnStep(world);
+        if (!alive || hp <= 0.0f || isFrozen || isStun || isScare) return;
+
+        if (!skipped_ && state == EnemyState::Attack) {
+            CardBase* target = world.FindCard(targetCardId);
+            bool blocked = true;
+            if (target != nullptr) {
+                blocked = IsBreadBlocker(target->cardId) ||
+                          CellHasBreadBlocker(world, target->gridCol, target->gridRow);
+            }
+            if (!blocked) {
+                state = EnemyState::Acting;
+                jumpActive_ = true;
+                jumpTimer_ = 0;
+                timer = 0;
+                attackTimer = 0;
+                targetCardId = kInvalidEntityId;
+                BattleEventBus::Instance().EmitSfx("snd_card_lift", 0.65f);
+            }
+        }
+
+        if (jumpActive_) {
+            if (state != EnemyState::Acting) {
+                jumpActive_ = false;
+            } else {
+                ++jumpTimer_;
+                const float step = 1.8f * (isSlowdown ? 0.5f : 1.0f);
+                x = std::max(kGridOffsetX - 45.0f, x - step);
+                if (jumpTimer_ >= attackAnim_ * (isSlowdown ? 12 : 6)) {
+                    skipped_ = true;
+                    jumpActive_ = false;
+                    jumpTimer_ = 0;
+                    moveSpeed = 0.30f;
+                    attackTimer = 0;
+                    timer = 0;
+                    state = EnemyState::Normal;
+                    spriteName = walkSpr_;
+                }
+                const GridCoord gc = world.WorldToGrid(x, y);
+                if (gc.valid) {
+                    gridCol = gc.col;
+                    gridRow = gc.row;
+                }
+            }
+        }
+    }
+
+private:
+    static bool IsBreadBlocker(const std::string& cid) {
+        return cid == "chocolate_bread" || cid == "pineapple_explosive_bread";
+    }
+
+    static bool CellHasBreadBlocker(BattleWorld& world, int col, int row) {
+        const GridCell* cell = world.GetCell(col, row);
+        if (cell == nullptr) return false;
+        for (int l = 0; l < 4; ++l) {
+            const EntityId cid = cell->cardLayers[static_cast<size_t>(l)];
+            if (cid == kInvalidEntityId) continue;
+            const CardBase* c = world.FindCard(cid);
+            if (c != nullptr && c->alive && c->hp > 0.0f && IsBreadBlocker(c->cardId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::string defaultId_;
+    std::string skateSpr_;
+    std::string walkSpr_;
+    float baseHp_ = 249.0f;
+    int attackAnim_ = 11;
+    bool skipped_ = false;
+    bool jumpActive_ = false;
+    int jumpTimer_ = 0;
+};
+
+// ============================================================================
+// 9b. OrangePrinceVaultMouse: orange_prince_mouse (obj_orange_prince_mouse)
+//     10*fs water entry -> spr_orange_prince_mouse_frog (2.25) -> 10*fs frog
+//     leap in Acting (2.5 px/tick or 0 if blocked by tall bread) -> prince form!
+// ============================================================================
+class OrangePrinceVaultMouse : public EnemyBase {
+public:
+    OrangePrinceVaultMouse() {
+        enemyId = "orange_prince_mouse";
+        spriteName = "spr_orange_prince_mouse_enter";
+        hp = 340.0f;
+        maxHp = 340.0f;
+        moveSpeed = 2.25f;
+        feature = TargetFeature::Water;
+        specialAsh = true;
+    }
+
+    void OnCreate(BattleWorld& world) override {
+        EnemyBase::OnCreate(world);
+        if (world.FindEnemyDef(enemyId) == nullptr) {
+            hp = 340.0f;
+            maxHp = 340.0f;
+        }
+        phase_ = 0;
+        phaseTimer_ = 0;
+        leapTimer_ = 0;
+        leapBlocked_ = false;
+        moveSpeed = 2.25f;
+        feature = TargetFeature::Water;
+        specialAsh = true;
+        spriteName = "spr_orange_prince_mouse_enter";
+    }
+
+    void OnStep(BattleWorld& world) override {
+        if (!alive || world.IsPaused()) return;
+        if (phase_ == 0) {
+            state = EnemyState::Acting;
+            EnemyBase::OnStep(world);
+            if (hp <= 0.0f) {
+                phase_ = 3;
+                moveSpeed = 0.30f;
+                spriteName = "spr_orange_prince_mouse";
+                state = EnemyState::Dead;
+                return;
+            }
+            if (isFrozen || isStun || isScare) return;
+            ++phaseTimer_;
+            const int enterMoveStart = isSlowdown ? 48 : 24;
+            const int enterFinishTicks = isSlowdown ? 120 : 60;
+            if (phaseTimer_ >= enterMoveStart) {
+                x -= isSlowdown ? 1.1f : 2.25f;
+            }
+            if (phaseTimer_ >= enterFinishTicks) {
+                phase_ = 1;
+                state = EnemyState::Normal;
+                timer = 0;
+                moveSpeed = 2.25f;
+                spriteName = "spr_orange_prince_mouse_frog";
+                BattleEventBus::Instance().EmitSfx("snd_enter_water", 0.85f);
+            }
+            return;
+        }
+        if (phase_ == 1) {
+            spriteName = "spr_orange_prince_mouse_frog";
+            EnemyBase::OnStep(world);
+            if (!alive || hp <= 0.0f) {
+                if (hp <= 0.0f) spriteName = "spr_orange_prince_mouse";
+                return;
+            }
+            if (!isFrozen && !isStun && !isScare && state == EnemyState::Attack) {
+                CardBase* target = world.FindCard(targetCardId);
+                leapBlocked_ = (target != nullptr) &&
+                               CellHasBreadBlocker(world, target->gridCol, target->gridRow);
+                phase_ = 2;
+                leapTimer_ = 0;
+                timer = 0;
+                attackTimer = 0;
+                targetCardId = kInvalidEntityId;
+                state = EnemyState::Acting;
+                spriteName = "spr_orange_prince_mouse_frog";
+            }
+            return;
+        }
+        if (phase_ == 2) {
+            state = EnemyState::Acting;
+            spriteName = "spr_orange_prince_mouse_frog";
+            EnemyBase::OnStep(world);
+            if (hp <= 0.0f) {
+                phase_ = 3;
+                moveSpeed = 0.30f;
+                spriteName = "spr_orange_prince_mouse";
+                state = EnemyState::Dead;
+                return;
+            }
+            if (isFrozen || isStun || isScare) return;
+            ++leapTimer_;
+            if (!leapBlocked_) {
+                x = std::max(kGridOffsetX - 45.0f, x - (isSlowdown ? 1.25f : 2.5f));
+            }
+            const GridCoord gc = world.WorldToGrid(x, y);
+            if (gc.valid) {
+                gridCol = gc.col;
+                gridRow = gc.row;
+            }
+            if (leapTimer_ >= 10 * (isSlowdown ? 12 : 6)) {
+                phase_ = 3;
+                leapTimer_ = 0;
+                timer = 0;
+                attackTimer = 0;
+                moveSpeed = 0.30f;
+                state = EnemyState::Normal;
+                const bool inWater = gc.valid && IsWaterCell(world, gc.col, gc.row);
+                spriteName = (gridCol >= 0 && inWater) ? "spr_orange_prince_mouse"
+                                                       : "spr_orange_prince_mouse_land";
+                BattleEventBus::Instance().EmitSfx("snd_enter_water", 0.65f);
+            }
+            return;
+        }
+        EnemyBase::OnStep(world);
+        if (phase_ == 3) {
+            const GridCoord gc = world.WorldToGrid(x, y);
+            const bool inWater = gc.valid && IsWaterCell(world, gc.col, gc.row);
+            spriteName = (gridCol >= 0 && inWater) ? "spr_orange_prince_mouse"
+                                                   : "spr_orange_prince_mouse_land";
+        }
+    }
+
+private:
+    static bool CellHasBreadBlocker(BattleWorld& world, int col, int row) {
+        const GridCell* cell = world.GetCell(col, row);
+        if (cell == nullptr) return false;
+        for (int l = 0; l < 4; ++l) {
+            const EntityId cid = cell->cardLayers[static_cast<size_t>(l)];
+            if (cid == kInvalidEntityId) continue;
+            const CardBase* c = world.FindCard(cid);
+            if (c != nullptr && c->alive && c->hp > 0.0f &&
+                (c->cardId == "chocolate_bread" || c->cardId == "pineapple_explosive_bread")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    int phase_ = 0;
+    int phaseTimer_ = 0;
+    int leapTimer_ = 0;
+    bool leapBlocked_ = false;
+};
+
+// ============================================================================
+// 9c. PeriodicLeaperMouse: soar_mouse, jet_mouse (obj_soar_mouse / obj_jet_mouse)
+//     Continuously leaps over all cards (empty block_list) using 16-frame
+//     Acting windup+leap animation (moving 2.5 px/tick during [9*fs, 16*fs]).
+// ============================================================================
+class PeriodicLeaperMouse : public EnemyBase {
+public:
+    PeriodicLeaperMouse(const char* idStr, const char* spr, float baseHp)
+        : defaultId_(idStr), spr_(spr), baseHp_(baseHp) {
+        enemyId = defaultId_;
+        spriteName = spr_;
+        hp = baseHp_;
+        maxHp = baseHp_;
+        moveSpeed = 0.90f;
+        canUseLadder = false;
+        feature = TargetFeature::Land;
+    }
+
+    void OnCreate(BattleWorld& world) override {
+        EnemyBase::OnCreate(world);
+        if (world.FindEnemyDef(enemyId) == nullptr) {
+            hp = baseHp_;
+            maxHp = baseHp_;
+            moveSpeed = 0.90f;
+            feature = TargetFeature::Land;
+        }
+        canUseLadder = false;
+        spriteName = spr_;
+        acting_ = false;
+        actingTimer_ = 0;
+    }
+
+    void OnStep(BattleWorld& world) override {
+        if (!alive || world.IsPaused()) return;
+        canUseLadder = false;
+
+        if (acting_) {
+            state = EnemyState::Acting;
+            spriteName = spr_;
+            EnemyBase::OnStep(world);
+            if (hp <= 0.0f) {
+                acting_ = false;
+                state = EnemyState::Dead;
+                return;
+            }
+            if (isFrozen || isStun || isScare) return;
+            ++actingTimer_;
+            const int fs = isSlowdown ? 12 : 6;
+            if (actingTimer_ >= 9 * fs && actingTimer_ <= 16 * fs) {
+                x = std::max(kGridOffsetX - 45.0f, x - (isSlowdown ? 1.25f : 2.5f));
+            }
+            const GridCoord gc = world.WorldToGrid(x, y);
+            if (gc.valid) {
+                gridCol = gc.col;
+                gridRow = gc.row;
+            }
+            if (actingTimer_ >= 16 * fs) {
+                acting_ = false;
+                actingTimer_ = 0;
+                state = EnemyState::Normal;
+                spriteName = spr_;
+                targetCardId = kInvalidEntityId;
+                timer = 0;
+            }
+            return;
+        }
+
+        spriteName = spr_;
+        EnemyBase::OnStep(world);
+        if (!alive || hp <= 0.0f || isFrozen || isStun || isScare) return;
+        if (state == EnemyState::Attack) {
+            acting_ = true;
+            actingTimer_ = 0;
+            state = EnemyState::Acting;
+            targetCardId = kInvalidEntityId;
+            timer = 0;
+        }
     }
 
 private:
     std::string defaultId_;
-    std::string activeSpr_;
-    std::string postSpr_;
-    float baseHp_ = 249.0f;
-    float fastSpeed_ = 0.90f;
-    float postSpeed_ = 0.30f;
-    bool repeatable_ = false;
-    bool aquatic_ = false;
-    bool hasVaulted_ = false;
-    int vaultCooldown_ = 0;
-    int introTicks_ = 0;
+    std::string spr_;
+    float baseHp_ = 500.0f;
+    bool acting_ = false;
+    int actingTimer_ = 0;
 };
 
 // ============================================================================
@@ -975,30 +1378,39 @@ public:
         }
 
         if (backTargetId != kInvalidEntityId && shotsFired_ < 8) {
-            // Parked bombardment mode
-            if (iceTimer > 0) { --iceTimer; isSlowdown = true; } else { isSlowdown = false; }
-            if (frozenTimer > 0) { --frozenTimer; isFrozen = true; } else { isFrozen = false; }
-            if (stunTimer > 0) { --stunTimer; isStun = true; } else { isStun = false; }
-            if (flashValue > 0.0f) flashValue = std::max(0.0f, flashValue - 10.0f);
-            if (isFrozen || isStun) return;
+            // Parked bombardment mode with synchronized 12-frame catapult launch windup
+            TickCustomActionStatuses(world, *this);
+            if (isFrozen || isStun || isScare) return;
 
             spriteName = idleSpr_;
             ++lobTimer_;
-            const int period = isSlowdown ? 420 : 240;
-            if (lobTimer_ >= period) {
-                lobTimer_ = 0;
-                ++shotsFired_;
+            const int flashSpeed = isSlowdown ? 12 : 6;
+            const int period = isSlowdown ? 600 : 300;
+            if (lobTimer_ < period - flashSpeed * 12) {
+                state = EnemyState::Idle;
+            } else {
+                state = EnemyState::Attack;
+            }
+            if (lobTimer_ == period - flashSpeed * 7) {
                 if (CardBase* target = world.FindCard(backTargetId)) {
                     BattleEventBus::Instance().EmitSfx("snd_throw", 0.75f);
                     BattleEventBus::Instance().EmitVfx("spr_engineer_bullet_effect",
-                                                       target->x, target->y, 1.4f, 20);
+                                                       target->x, target->y, 1.4f, 30);
                     target->OnDamaged(world, lobDamage_);
                 }
+            }
+            if (lobTimer_ >= period) {
+                lobTimer_ = 0;
+                ++shotsFired_;
+                state = EnemyState::Idle;
             }
             return;
         }
 
         // No backline cards (or ammo exhausted): roll forward and crush remaining cards!
+        if (state == EnemyState::Acting || state == EnemyState::Idle) {
+            state = EnemyState::Normal;
+        }
         spriteName = moveSpr_;
         EnemyBase::OnStep(world);
     }
@@ -1029,6 +1441,7 @@ public:
         maxHp = baseHp_;
         moveSpeed = 0.90f;
         atk = biteAtk_;
+        canUseLadder = false;
         feature = TargetFeature::Underground;
         state = EnemyState::Dig;
     }
@@ -1040,6 +1453,8 @@ public:
             maxHp = baseHp_;
         }
         atk = std::max(atk, biteAtk_);
+        canUseLadder = false;
+        drawScaleX = 1.0f;
         feature = TargetFeature::Underground;
         state = EnemyState::Dig;
         spriteName = prefix_ + "_dig";
@@ -1094,15 +1509,18 @@ public:
             if (phaseTicks_ >= 78) {
                 state = EnemyState::Normal;
                 spriteName = prefix_;
+                drawScaleX = -1.0f;
                 phaseTicks_ = 0;
                 attackTimer = 0;
             }
         } else {
             // Surfacing complete: walk RIGHTWARDS chewing player cards from behind!
             spriteName = prefix_;
+            drawScaleX = -1.0f;
             CardBase* rearTarget = nullptr;
             for (const auto& c : world.GetCards()) {
                 if (!c || !c->alive || c->hp <= 0.0f || c->gridRow != gridRow) continue;
+                if (c->layer == CardLayer::Floating) continue;
                 const float dx = c->x - x;
                 if (dx >= -24.0f && dx <= 76.0f) {
                     if (rearTarget == nullptr || c->x < rearTarget->x ||
@@ -1225,9 +1643,13 @@ public:
         }
 
         if (state == EnemyState::Acting) {
+            if (iceTimer > 0) { --iceTimer; isSlowdown = true; } else { isSlowdown = false; }
+            if (frozenTimer > 0) { --frozenTimer; isFrozen = true; } else { isFrozen = false; }
+            if (stunTimer > 0) { --stunTimer; isStun = true; } else { isStun = false; }
             if (flashValue > 0.0f) flashValue = std::max(0.0f, flashValue - 10.0f);
+            if (isFrozen || isStun) return;
             ++dropTicks_;
-            if (dropTicks_ >= 36) {
+            if (dropTicks_ >= (isSlowdown ? 72 : 36)) {
                 state = EnemyState::Normal;
                 feature = TargetFeature::Land;
                 moveSpeed = 0.36f;
@@ -1242,7 +1664,7 @@ public:
                         }
                     }
                     BattleEventBus::Instance().EmitSfx("snd_bullet_explode", 0.8f);
-                    BattleEventBus::Instance().EmitVfx("spr_coke_bomb_explode", x, y, 1.3f, 20);
+                    BattleEventBus::Instance().EmitVfx("spr_coke_bomb_explode", x, y, 1.3f, 35);
                 }
             }
             return;
@@ -1308,7 +1730,7 @@ public:
                 x = c->x;
                 targetY_ = c->y - 12.0f;
                 y = targetY_ - 220.0f;
-                BattleEventBus::Instance().EmitVfx("spr_bat_mouse_target", c->x, c->y, 1.6f, 60);
+                BattleEventBus::Instance().EmitVfx("spr_bat_mouse_target", c->x, c->y, 1.6f, 30);
                 return;
             }
         }
@@ -1398,52 +1820,111 @@ public:
             moveSpeed = baseSpeed_;
             feature = isAquatic_ ? TargetFeature::Water : TargetFeature::Land;
         }
-        spriteName = InitialSprite();
-        throwCountdown_ = 300;
+        const GridCoord gc = world.WorldToGrid(x, y);
+        inWater_ = isAquatic_ && gc.valid && IsWaterCell(world, gc.col, gc.row);
+        enterWaterTicks_ = 0;
+        spriteName = isAquatic_
+                         ? (inWater_ ? "spr_water_penguin_mouse" : "spr_water_penguin_mouse_land")
+                         : InitialSprite();
+        throwCountdown_ = isArson_ ? 360 : 300;
         thrown_ = false;
-        windupTicks_ = 0;
+        throwing_ = false;
+        throwTimer_ = 0;
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!alive) return;
-        if (!world.IsPaused() && !isFrozen && !isStun && hp > 0.0f) {
-            const GridCoord gc = world.WorldToGrid(x, y);
-            const bool inWater = isAquatic_ && gc.valid && IsWaterCell(world, gc.col, gc.row);
+        if (!alive || world.IsPaused()) return;
+        const GridCoord gc = world.WorldToGrid(x, y);
+        const bool nowWater = isAquatic_ && gc.valid && IsWaterCell(world, gc.col, gc.row);
 
-            if (windupTicks_ > 0) {
-                --windupTicks_;
-                if (windupTicks_ == 18) {
-                    ExecuteBombThrow(world);
-                }
-                if (windupTicks_ == 0) {
-                    thrown_ = true;
-                    if (isArson_) {
-                        moveSpeed = 0.30f;
-                        spriteName = "spr_arson_mouse";
-                    } else if (isAquatic_) {
-                        spriteName = inWater ? "spr_water_penguin_mouse" : "spr_water_penguin_mouse_land";
-                    } else {
-                        spriteName = "spr_penguin_mouse";
-                    }
-                }
+        if (throwing_) {
+            if (hp <= 0.0f) {
+                throwing_ = false;
+                spriteName = PostThrowSprite(nowWater);
+                EnemyBase::OnStep(world);
                 return;
             }
-
-            if (!thrown_) {
-                --throwCountdown_;
-                if ((throwCountdown_ <= 0 || state == EnemyState::Attack) && gc.col <= 8 && gc.col >= 0) {
-                    windupTicks_ = isArson_ ? 54 : 36;
-                    if (isArson_) {
-                        spriteName = "spr_arson_mouse_throw";
-                    } else if (isAquatic_) {
-                        spriteName = "spr_water_penguin_mouse_throw";
-                    } else {
-                        spriteName = "spr_penguin_mouse_throw";
-                    }
-                    return;
+            TickCustomActionStatuses(world, *this);
+            if (isFrozen || isStun || isScare) return;
+            state = EnemyState::Appear;
+            ++throwTimer_;
+            const int fs5 = isSlowdown ? 10 : 5;
+            if (isArson_) {
+                const int readyTicks = 10 * fs5;
+                const int releaseTick = readyTicks + 6 * fs5;
+                const int finishTicks = readyTicks + 9 * fs5;
+                spriteName = (throwTimer_ <= readyTicks) ? "spr_arson_mouse_ready"
+                                                         : "spr_arson_mouse_throw";
+                if (throwTimer_ == releaseTick) {
+                    ExecuteBombThrow(world);
+                }
+                if (throwTimer_ >= finishTicks) {
+                    throwing_ = false;
+                    thrown_ = true;
+                    moveSpeed = 0.30f;
+                    state = EnemyState::Normal;
+                    spriteName = "spr_arson_mouse";
                 }
             } else if (isAquatic_) {
-                spriteName = inWater ? "spr_water_penguin_mouse" : "spr_water_penguin_mouse_land";
+                const int releaseTick = 8 * fs5;
+                const int finishTicks = 12 * fs5;
+                spriteName = "spr_water_penguin_mouse_throw";
+                if (throwTimer_ == releaseTick) {
+                    ExecuteBombThrow(world);
+                }
+                if (throwTimer_ >= finishTicks) {
+                    throwing_ = false;
+                    thrown_ = true;
+                    state = EnemyState::Normal;
+                    inWater_ = nowWater;
+                    spriteName = PostThrowSprite(nowWater);
+                }
+            } else {
+                const int releaseTick = 6 * fs5;
+                const int finishTicks = 9 * fs5;
+                spriteName = "spr_penguin_mouse_throw";
+                if (throwTimer_ == releaseTick) {
+                    ExecuteBombThrow(world);
+                }
+                if (throwTimer_ >= finishTicks) {
+                    throwing_ = false;
+                    thrown_ = true;
+                    state = EnemyState::Normal;
+                    spriteName = "spr_penguin_mouse";
+                }
+            }
+            return;
+        }
+
+        if (isAquatic_ && hp > 0.0f) {
+            if (nowWater != inWater_) {
+                inWater_ = nowWater;
+                enterWaterTicks_ = 13 * (isSlowdown ? 12 : 6);
+                spriteName = "spr_water_penguin_mouse_enter";
+                BattleEventBus::Instance().EmitSfx("snd_enter_water", 0.7f);
+                BattleEventBus::Instance().EmitVfx("spr_enter_water_effect", x, y + 16.0f, 1.5f, 20);
+            } else if (enterWaterTicks_ > 0) {
+                if (!isFrozen && !isStun && !isScare) {
+                    --enterWaterTicks_;
+                }
+                if (enterWaterTicks_ == 0) {
+                    spriteName = PostThrowSprite(inWater_);
+                }
+            } else {
+                spriteName = PostThrowSprite(inWater_);
+            }
+        }
+
+        if (!isFrozen && !isStun && !isScare && hp > 0.0f && !thrown_ && enterWaterTicks_ == 0) {
+            --throwCountdown_;
+            if ((throwCountdown_ <= 0 || state == EnemyState::Attack) && gc.col <= 8 && gc.col >= 0) {
+                throwing_ = true;
+                throwTimer_ = 0;
+                state = EnemyState::Appear;
+                spriteName = isArson_ ? "spr_arson_mouse_ready"
+                                      : (isAquatic_ ? "spr_water_penguin_mouse_throw"
+                                                    : "spr_penguin_mouse_throw");
+                return;
             }
         }
         EnemyBase::OnStep(world);
@@ -1454,6 +1935,12 @@ private:
         if (isArson_) return "spr_arson_mouse_bomb";
         if (isAquatic_) return "spr_water_penguin_mouse_land";
         return "spr_penguin_mouse_bomb";
+    }
+
+    std::string PostThrowSprite(bool inWater) const {
+        if (isArson_) return "spr_arson_mouse";
+        if (isAquatic_) return inWater ? "spr_water_penguin_mouse" : "spr_water_penguin_mouse_land";
+        return "spr_penguin_mouse";
     }
 
     void ExecuteBombThrow(BattleWorld& world) {
@@ -1483,7 +1970,7 @@ private:
             }
             BattleEventBus::Instance().EmitSfx("snd_coke_bomb_explode", 0.9f);
             BattleEventBus::Instance().EmitVfx("spr_arson_mouse_bullet_effect",
-                                               impactPos.x, impactPos.y, 1.8f, 26);
+                                               impactPos.x, impactPos.y, 1.8f, 35);
         } else {
             // Penguin ice bomb: chills and freezes target cell cards!
             std::vector<EntityId> victims;
@@ -1504,7 +1991,7 @@ private:
             }
             BattleEventBus::Instance().EmitSfx("snd_mouse_frozen", 0.8f);
             BattleEventBus::Instance().EmitVfx("spr_freeze_gem_effect",
-                                               impactPos.x, impactPos.y, 1.5f, 24);
+                                               impactPos.x, impactPos.y, 1.5f, 100);
         }
     }
 
@@ -1513,8 +2000,11 @@ private:
     float baseSpeed_ = 0.60f;
     bool isArson_ = false;
     bool isAquatic_ = false;
+    bool inWater_ = false;
+    int enterWaterTicks_ = 0;
     int throwCountdown_ = 300;
-    int windupTicks_ = 0;
+    int throwTimer_ = 0;
+    bool throwing_ = false;
     bool thrown_ = false;
 };
 
@@ -1542,17 +2032,20 @@ public:
     }
 
     float OnTakeDamage(BattleWorld& world, float amount, DamageType type) override {
-        if (type == DamageType::Normal && !isFrozen && !isStun && state != EnemyState::Attack) {
+        const bool straightShot = (type == DamageType::Normal || type == DamageType::Ice);
+        if (straightShot && !isFrozen && !isStun && !isScare &&
+            state != EnemyState::Attack && hp > 0.0f) {
             if (danceTicks_ > 0) {
-                return 0.0f; // Actively dodging while dancing!
+                return 0.0f; // Actively dodging while dancing (unless frozen/stunned/scared)!
             }
-            if (danceCooldown_ <= 0 && hp > 0.0f) {
+            if (danceCooldown_ <= 0) {
                 static const char* kDanceSprs[3] = {
                     "spr_non_mainstream_mouse_dance_1",
                     "spr_non_mainstream_mouse_dance_2",
                     "spr_non_mainstream_mouse_dance_3",
                 };
-                danceTicks_ = 84;
+                danceTicks_ = isSlowdown ? 138 : 84;
+                state = EnemyState::Acting;
                 spriteName = kDanceSprs[world.NextRandomInt(0, 2)];
                 return 0.0f;
             }
@@ -1562,19 +2055,30 @@ public:
 
     void OnStep(BattleWorld& world) override {
         if (!alive) return;
-        if (!world.IsPaused() && !isFrozen && !isStun) {
-            if (danceTicks_ > 0) {
+        if (hp <= 0.0f) {
+            danceTicks_ = 0;
+            spriteName = "spr_non_mainstream_mouse";
+            EnemyBase::OnStep(world);
+            return;
+        }
+        if (!world.IsPaused() && danceTicks_ > 0) {
+            if (iceTimer > 0) { --iceTimer; isSlowdown = true; } else { isSlowdown = false; }
+            if (frozenTimer > 0) { --frozenTimer; isFrozen = true; } else { isFrozen = false; }
+            if (stunTimer > 0) { --stunTimer; isStun = true; } else { isStun = false; }
+            if (scareTimer > 0) { --scareTimer; isScare = true; } else { isScare = false; }
+            if (flashValue > 0.0f) flashValue = std::max(0.0f, flashValue - 10.0f);
+            if (!isFrozen && !isStun && !isScare) {
                 --danceTicks_;
-                if (flashValue > 0.0f) flashValue = std::max(0.0f, flashValue - 10.0f);
                 if (danceTicks_ == 0) {
+                    state = EnemyState::Normal;
                     spriteName = "spr_non_mainstream_mouse";
                     danceCooldown_ = isSlowdown ? 240 : 120;
                 }
-                return;
             }
-            if (danceCooldown_ > 0) {
-                --danceCooldown_;
-            }
+            return;
+        }
+        if (!world.IsPaused() && !isFrozen && !isStun && !isScare && danceCooldown_ > 0) {
+            --danceCooldown_;
         }
         EnemyBase::OnStep(world);
     }
@@ -1613,33 +2117,43 @@ public:
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!alive) return;
-        if (!world.IsPaused() && !isFrozen && !isStun && hp > 0.0f) {
-            if (performAnimTicks_ > 0) {
-                --performAnimTicks_;
-                if (flashValue > 0.0f) flashValue = std::max(0.0f, flashValue - 10.0f);
-                if (performAnimTicks_ == 1) {
-                    for (const auto& ally : world.GetEnemies()) {
-                        if (ally && ally->alive && ally->hp > 0.0f) {
-                            if (!ally->isBoss && ally->maxHp < healAmount_) {
-                                ally->maxHp = healAmount_;
-                            }
-                            ally->hp = std::min(ally->maxHp, ally->hp + healAmount_);
-                        }
-                    }
-                    BattleEventBus::Instance().EmitVfx("spr_flute_mouse_effect", x, y - 36.0f, 1.7f, 28);
-                    BattleEventBus::Instance().EmitVfx("spr_card_heal_effect", x, y - 20.0f, 1.5f, 22);
-                }
-                if (performAnimTicks_ == 0) {
-                    spriteName = walkSpr_;
-                    performTimer_ = 0;
-                }
+        if (!alive || world.IsPaused()) return;
+        if (performAnimTicks_ > 0) {
+            if (hp <= 0.0f) {
+                performAnimTicks_ = 0;
+                spriteName = walkSpr_;
+                EnemyBase::OnStep(world);
                 return;
             }
-
+            TickCustomActionStatuses(world, *this);
+            if (isFrozen || isStun || isScare) return;
+            state = EnemyState::Acting;
+            --performAnimTicks_;
+            if (performAnimTicks_ == 1) {
+                for (const auto& ally : world.GetEnemies()) {
+                    if (ally && ally->alive && ally->hp > 0.0f) {
+                        if (!ally->isBoss && ally->maxHp < healAmount_) {
+                            ally->maxHp = healAmount_;
+                        }
+                        ally->hp = std::min(ally->maxHp, ally->hp + healAmount_);
+                    }
+                }
+                BattleEventBus::Instance().EmitVfx("spr_flute_mouse_effect", x, y - 36.0f, 1.7f, 110);
+                BattleEventBus::Instance().EmitVfx("spr_card_heal_effect", x, y - 20.0f, 1.5f, 50);
+            }
+            if (performAnimTicks_ == 0) {
+                state = EnemyState::Normal;
+                spriteName = walkSpr_;
+                performTimer_ = 0;
+            }
+            return;
+        }
+        if (!isFrozen && !isStun && !isScare && hp > 0.0f) {
             ++performTimer_;
-            if (performTimer_ >= 420) {
-                performAnimTicks_ = 72;
+            const int performInterval = isSlowdown ? 840 : 420;
+            if (performTimer_ >= performInterval) {
+                performAnimTicks_ = isSlowdown ? 144 : 72;
+                state = EnemyState::Acting;
                 spriteName = performSpr_;
                 return;
             }
@@ -1658,14 +2172,155 @@ private:
 };
 
 // ============================================================================
-// 19. GiantSmashMouse: giant_mouse, panda_mouse (throws imp), wrestler_mouse (throws imp)
+// 19. GiantSmashMouse & Parabolic Thrown Imps (little_panda_mouse, little_wrestler_mouse)
 // ============================================================================
+struct PendingThrownImpA {
+    bool active = false;
+    float spawnY = 0.0f;
+    float targetX = 0.0f;
+    float targetY = 0.0f;
+};
+PendingThrownImpA g_pendingThrownImpA{};
+
+class ThrownImpMouseA : public EnemyBase {
+public:
+    ThrownImpMouseA(const char* idStr, const char* throwSpr, const char* walkSpr, float baseHp)
+        : defaultId_(idStr), throwSpr_(throwSpr), walkSpr_(walkSpr), baseHp_(baseHp) {
+        enemyId = defaultId_;
+        spriteName = throwSpr_;
+        hp = baseHp_;
+        maxHp = baseHp_;
+        moveSpeed = 0.30f;
+        feature = TargetFeature::Air;
+    }
+
+    void OnCreate(BattleWorld& world) override {
+        EnemyBase::OnCreate(world);
+        hp = baseHp_;
+        maxHp = baseHp_;
+        moveSpeed = 0.30f;
+        atk = 10.0f;
+        atkCycle = 36;
+        if (g_pendingThrownImpA.active) {
+            y = g_pendingThrownImpA.spawnY;
+            targetX_ = std::max(kGridOffsetX + 16.0f, g_pendingThrownImpA.targetX);
+            targetY_ = g_pendingThrownImpA.targetY;
+            const float distX = targetX_ - x;
+            const float flightF =
+                std::clamp(75.0f + (std::fabs(distX) / 1000.0f) * 45.0f, 75.0f, 120.0f);
+            flightTotalTicks_ = std::max(30, static_cast<int>(std::lround(flightF)));
+            const float tF = static_cast<float>(flightTotalTicks_);
+            gravity_ = 0.22f;
+            vx_ = distX / tF;
+            vy_ = (targetY_ - y - 0.5f * gravity_ * tF * tF) / tF;
+            phase_ = 0;
+            flightTick_ = 0;
+            landTicks_ = 0;
+            feature = TargetFeature::Air;
+            state = EnemyState::Appear;
+            spriteName = throwSpr_;
+        } else {
+            phase_ = 2;
+            feature = TargetFeature::Land;
+            state = EnemyState::Normal;
+            spriteName = walkSpr_;
+        }
+    }
+
+    void OnStep(BattleWorld& world) override {
+        if (!alive || world.IsPaused()) return;
+        if (phase_ == 0) {
+            TickCustomActionStatuses(world, *this);
+            if (hp <= 0.0f) {
+                y = targetY_;
+                feature = TargetFeature::Land;
+                spriteName = walkSpr_;
+                state = EnemyState::Dead;
+                return;
+            }
+            feature = TargetFeature::Air;
+            state = EnemyState::Appear;
+            spriteName = throwSpr_;
+            ++flightTick_;
+            x = std::max(kGridOffsetX + 16.0f, x + vx_);
+            y += vy_ + 0.5f * gravity_;
+            vy_ += gravity_;
+            const GridCoord gc = world.WorldToGrid(x, targetY_);
+            gridCol = gc.col;
+            if (flightTick_ >= flightTotalTicks_ || (vy_ > 0.0f && y >= targetY_)) {
+                x = std::max(kGridOffsetX + 16.0f, targetX_);
+                y = targetY_;
+                phase_ = 1;
+                landTicks_ = 0;
+                feature = TargetFeature::Land;
+                state = EnemyState::Acting;
+                spriteName = throwSpr_;
+                timer = 0;
+            }
+            return;
+        }
+        if (phase_ == 1) {
+            if (hp <= 0.0f) {
+                phase_ = 2;
+                spriteName = walkSpr_;
+                EnemyBase::OnStep(world);
+                return;
+            }
+            state = EnemyState::Acting;
+            spriteName = throwSpr_;
+            EnemyBase::OnStep(world);
+            if (!alive || hp <= 0.0f || isFrozen || isStun || isScare) return;
+            ++landTicks_;
+            if (landTicks_ >= 3 * (isSlowdown ? 12 : 6)) {
+                phase_ = 2;
+                landTicks_ = 0;
+                state = EnemyState::Normal;
+                spriteName = walkSpr_;
+                moveSpeed = 0.30f;
+                timer = 0;
+            }
+            return;
+        }
+        spriteName = walkSpr_;
+        EnemyBase::OnStep(world);
+    }
+
+private:
+    std::string defaultId_;
+    std::string throwSpr_;
+    std::string walkSpr_;
+    float baseHp_ = 100.0f;
+    float targetX_ = 0.0f;
+    float targetY_ = 0.0f;
+    float vx_ = 0.0f;
+    float vy_ = 0.0f;
+    float gravity_ = 0.22f;
+    int flightTotalTicks_ = 75;
+    int flightTick_ = 0;
+    int landTicks_ = 0;
+    int phase_ = 0; // 0=parabolic flight, 1=landing recovery, 2=walking
+};
+
+class LittlePandaMouse final : public ThrownImpMouseA {
+public:
+    LittlePandaMouse()
+        : ThrownImpMouseA("little_panda_mouse", "spr_little_panda_throw", "spr_little_panda", 100.0f) {}
+};
+
+class LittleWrestlerMouse final : public ThrownImpMouseA {
+public:
+    LittleWrestlerMouse()
+        : ThrownImpMouseA("little_wrestler_mouse", "spr_little_wrestler_throw", "spr_little_wrestler", 200.0f) {}
+};
+
 class GiantSmashMouse : public EnemyBase {
 public:
     GiantSmashMouse(const char* idStr, const char* carrySpr, const char* throwSpr,
-                    const char* postSpr, float baseHp, bool throwsImp)
+                    const char* postSpr, float baseHp, bool throwsImp,
+                    const char* impEnemyId = "")
         : defaultId_(idStr), carrySpr_(carrySpr), throwSpr_(throwSpr),
-          postSpr_(postSpr), baseHp_(baseHp), throwsImp_(throwsImp) {
+          postSpr_(postSpr), impEnemyId_(impEnemyId),
+          baseHp_(baseHp), throwsImp_(throwsImp) {
         enemyId = defaultId_;
         spriteName = carrySpr_;
         hp = baseHp_;
@@ -1692,30 +2347,49 @@ public:
         }
         spriteName = carrySpr_;
         impThrown_ = false;
-        throwAnimTicks_ = 0;
+        throwing_ = false;
+        throwTimer_ = 0;
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!alive) return;
-        if (!world.IsPaused() && !isFrozen && !isStun && !isScare && hp > 0.0f) {
-            if (throwAnimTicks_ > 0) {
-                --throwAnimTicks_;
-                if (throwAnimTicks_ == 20) {
-                    const int landCol = ClampIndex(world.NextRandomInt(2, 3), 0, std::max(0, world.GetCols() - 1));
-                    const float landX = world.GridToWorld(landCol, gridRow).x;
-                    world.SpawnEnemy("cucumber_normal_mouse", gridRow, landX, 1.0f);
-                    BattleEventBus::Instance().EmitSfx("snd_throw", 0.85f);
-                }
-                if (throwAnimTicks_ == 0) {
-                    spriteName = postSpr_;
-                }
+        if (!alive || world.IsPaused()) return;
+        if (throwing_) {
+            if (hp <= 0.0f) {
+                throwing_ = false;
+                spriteName = postSpr_;
+                EnemyBase::OnStep(world);
                 return;
             }
-
+            TickCustomActionStatuses(world, *this);
+            if (isFrozen || isStun || isScare) return;
+            state = EnemyState::Appear;
+            spriteName = throwSpr_;
+            ++throwTimer_;
+            const int fs = isSlowdown ? 12 : 6;
+            if (throwTimer_ == 7 * fs) {
+                const int landCol = ClampIndex(world.NextRandomInt(2, 3), 0, std::max(0, world.GetCols() - 1));
+                const WorldPos landPos = world.GridToWorld(landCol, gridRow);
+                const char* spawnId = impEnemyId_.empty() ? "little_panda_mouse" : impEnemyId_.c_str();
+                g_pendingThrownImpA = PendingThrownImpA{true, y - 125.0f, landPos.x, y};
+                world.SpawnEnemy(spawnId, gridRow, x + 35.0f, 1.0f);
+                g_pendingThrownImpA = PendingThrownImpA{};
+                BattleEventBus::Instance().EmitSfx("snd_throw", 0.85f);
+            }
+            if (throwTimer_ >= 14 * fs) {
+                throwing_ = false;
+                throwTimer_ = 0;
+                state = EnemyState::Normal;
+                spriteName = postSpr_;
+            }
+            return;
+        }
+        if (!isFrozen && !isStun && !isScare && hp > 0.0f) {
             const GridCoord gc = world.WorldToGrid(x, y);
             if (throwsImp_ && !impThrown_ && hp <= maxHp * 0.5f && gc.col > 3) {
                 impThrown_ = true;
-                throwAnimTicks_ = 44;
+                throwing_ = true;
+                throwTimer_ = 0;
+                state = EnemyState::Appear;
                 spriteName = throwSpr_;
                 return;
             }
@@ -1728,14 +2402,16 @@ private:
     std::string carrySpr_;
     std::string throwSpr_;
     std::string postSpr_;
+    std::string impEnemyId_;
     float baseHp_ = 1800.0f;
     bool throwsImp_ = false;
     bool impThrown_ = false;
-    int throwAnimTicks_ = 0;
+    bool throwing_ = false;
+    int throwTimer_ = 0;
 };
 
 // ============================================================================
-// 20. CanJumperMouse: can_mouse (explosive boost jump when blasted or blocked!)
+// 20. CanJumperMouse: can_mouse (parabolic boost leap in Appear + landing in Acting!)
 // ============================================================================
 class CanJumperMouse : public EnemyBase {
 public:
@@ -1754,6 +2430,11 @@ public:
             maxHp = 800.0f;
             moveSpeed = 0.30f;
         }
+        canUsed_ = false;
+        leapPhase_ = 0;
+        landTicks_ = 0;
+        baseY_ = y;
+        cvspeed_ = 0.0f;
         spriteName = "spr_can_mouse_with_can";
     }
 
@@ -1762,7 +2443,7 @@ public:
             // Blast propels can_mouse forward while absorbing half the shock!
             const float reduced = EnemyBase::OnTakeDamage(world, amount * 0.45f, DamageType::Normal);
             if (hp > 0.0f) {
-                TriggerCanJump();
+                TriggerCanJump(world);
             }
             return reduced;
         }
@@ -1770,23 +2451,65 @@ public:
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!alive) return;
-        if (!world.IsPaused() && !isFrozen && !isStun && hp > 0.0f) {
-            if (jumpTicks_ > 0) {
-                --jumpTicks_;
-                x = std::max(kGridOffsetX + 20.0f, x - 3.6f);
-                if (jumpTicks_ == 0) {
-                    spriteName = "spr_can_mouse";
-                    state = EnemyState::Normal;
-                    targetCardId = kInvalidEntityId;
-                }
-                const GridCoord gc = world.WorldToGrid(x, y);
-                gridCol = gc.col;
-                gridRow = gc.row;
+        if (!alive || world.IsPaused()) return;
+        if (leapPhase_ == 1) {
+            if (hp <= 0.0f) {
+                leapPhase_ = 0;
+                y = baseY_;
+                feature = TargetFeature::Land;
+                spriteName = "spr_can_mouse";
+                EnemyBase::OnStep(world);
                 return;
             }
+            TickCustomActionStatuses(world, *this);
+            if (isFrozen || isStun || isScare) return;
+            state = EnemyState::Appear;
+            feature = TargetFeature::Air;
+            spriteName = "spr_can_mouse_drop";
+            const float scale = isSlowdown ? 0.5f : 1.0f;
+            x = std::max(kGridOffsetX + 16.0f, x - 4.0f * scale);
+            y -= cvspeed_ * scale;
+            cvspeed_ -= 0.2f * scale;
+            if (cvspeed_ < 0.0f && y >= baseY_) {
+                y = baseY_;
+                leapPhase_ = 2;
+                landTicks_ = 0;
+                feature = TargetFeature::Land;
+                state = EnemyState::Acting;
+            }
+            const GridCoord gc = world.WorldToGrid(x, baseY_);
+            gridCol = gc.col;
+            gridRow = gc.row;
+            return;
+        }
+        if (leapPhase_ == 2) {
+            if (hp <= 0.0f) {
+                leapPhase_ = 0;
+                y = baseY_;
+                feature = TargetFeature::Land;
+                spriteName = "spr_can_mouse";
+                EnemyBase::OnStep(world);
+                return;
+            }
+            TickCustomActionStatuses(world, *this);
+            if (isFrozen || isStun || isScare) return;
+            state = EnemyState::Acting;
+            feature = TargetFeature::Land;
+            spriteName = "spr_can_mouse_drop";
+            ++landTicks_;
+            if (landTicks_ >= 10 * (isSlowdown ? 12 : 6)) {
+                leapPhase_ = 0;
+                landTicks_ = 0;
+                spriteName = "spr_can_mouse";
+                state = EnemyState::Normal;
+                targetCardId = kInvalidEntityId;
+            }
+            return;
+        }
+        baseY_ = y;
+        if (!isFrozen && !isStun && !isScare && hp > 0.0f) {
             if (!canUsed_ && state == EnemyState::Attack) {
-                TriggerCanJump();
+                TriggerCanJump(world);
                 return;
             }
         }
@@ -1794,27 +2517,40 @@ public:
     }
 
 private:
-    void TriggerCanJump() {
+    void TriggerCanJump(const BattleWorld& world) {
         canUsed_ = true;
-        jumpTicks_ = 48;
+        leapPhase_ = 1;
+        landTicks_ = 0;
+        baseY_ = y;
+        cvspeed_ = 7.0f;
+        state = EnemyState::Appear;
+        feature = TargetFeature::Air;
         spriteName = "spr_can_mouse_drop";
+        SpriteAnimSystem::SpawnArmorDropVisual(
+            "spr_can", 0, x, y - 91.0f, y - 16.0f,
+            gridRow, false, IsWaterCell(world, gridCol, gridRow),
+            6.5f, -6.5f, 0.8f);
         BattleEventBus::Instance().EmitSfx("snd_bullet_explode", 0.75f);
     }
 
     bool canUsed_ = false;
-    int jumpTicks_ = 0;
+    int leapPhase_ = 0; // 0=normal, 1=parabolic flight (Appear), 2=landing recovery (Acting)
+    int landTicks_ = 0;
+    float baseY_ = 0.0f;
+    float cvspeed_ = 0.0f;
 };
 
 // ============================================================================
 // 21. CrossSummonerMouse: warrior_mouse, naruto_mouse
-//     Dashes into lane at 1.20 speed, strikes, and summons 4-way cross squad!
+//     Dashes into lane at 1.20 speed, strikes, and summons 4-way cross squad
+//     (warrior_minion_mouse / naruto_minion_mouse) with 4-slot tracking!
 // ============================================================================
 class CrossSummonerMouse : public EnemyBase {
 public:
     CrossSummonerMouse(const char* idStr, const char* walkSpr, const char* summonSpr,
-                       float baseHp, float dashStrikeDmg)
+                       const char* minionId, float baseHp, float dashStrikeDmg)
         : defaultId_(idStr), walkSpr_(walkSpr), summonSpr_(summonSpr),
-          baseHp_(baseHp), dashStrikeDmg_(dashStrikeDmg) {
+          minionId_(minionId), baseHp_(baseHp), dashStrikeDmg_(dashStrikeDmg) {
         enemyId = defaultId_;
         spriteName = summonSpr_;
         hp = baseHp_;
@@ -1832,43 +2568,64 @@ public:
         moveSpeed = 1.20f;
         spriteName = summonSpr_;
         dashTicks_ = 0;
-        summonCooldown_ = 480;
+        summonCooldown_ = 900;
         castingTicks_ = 0;
+        instLeft_ = kInvalidEntityId;
+        instRight_ = kInvalidEntityId;
+        instUp_ = kInvalidEntityId;
+        instDown_ = kInvalidEntityId;
     }
 
     void OnStep(BattleWorld& world) override {
-        if (!alive) return;
-        if (!world.IsPaused() && !isFrozen && !isStun && hp > 0.0f) {
+        if (!alive || world.IsPaused()) return;
+        if (!dashing_ && castingTicks_ > 0) {
+            if (hp <= 0.0f) {
+                castingTicks_ = 0;
+                spriteName = walkSpr_;
+                EnemyBase::OnStep(world);
+                return;
+            }
+            TickCustomActionStatuses(world, *this);
+            if (isFrozen || isStun || isScare) return;
+            state = EnemyState::Acting;
+            spriteName = summonSpr_;
+            --castingTicks_;
+            if (castingTicks_ == 1) {
+                SpawnCrossSquad(world);
+            }
+            if (castingTicks_ == 0) {
+                state = EnemyState::Normal;
+                spriteName = walkSpr_;
+                summonCooldown_ = 900;
+            }
+            return;
+        }
+        if (!isFrozen && !isStun && !isScare && hp > 0.0f) {
             if (dashing_) {
                 ++dashTicks_;
-                if (state == EnemyState::Attack || dashTicks_ >= 240) {
+                if (state == EnemyState::Attack || dashTicks_ >= (isSlowdown ? 480 : 240)) {
                     dashing_ = false;
                     moveSpeed = 0.27f;
                     if (CardBase* target = world.FindCard(targetCardId)) {
                         if (target->alive && !target->invincible) {
                             target->OnDamaged(world, dashStrikeDmg_);
+                            BattleEventBus::Instance().EmitSfx("snd_chomp1", 0.65f);
                         }
                     }
-                    castingTicks_ = 48;
+                    castingTicks_ = 16 * (isSlowdown ? 12 : 6);
+                    state = EnemyState::Acting;
                     spriteName = summonSpr_;
+                    targetCardId = kInvalidEntityId;
                     return;
                 }
-            } else if (castingTicks_ > 0) {
-                --castingTicks_;
-                if (castingTicks_ == 1) {
-                    SpawnCrossSquad(world);
-                }
-                if (castingTicks_ == 0) {
-                    spriteName = walkSpr_;
-                    summonCooldown_ = 540;
-                }
-                return;
             } else {
                 if (summonCooldown_ > 0) {
                     --summonCooldown_;
-                } else {
-                    castingTicks_ = 48;
+                } else if (HasMissingSummonSlot(world)) {
+                    castingTicks_ = 16 * (isSlowdown ? 12 : 6);
+                    state = EnemyState::Acting;
                     spriteName = summonSpr_;
+                    targetCardId = kInvalidEntityId;
                     return;
                 }
             }
@@ -1877,16 +2634,41 @@ public:
     }
 
 private:
+    static bool SlotAlive(BattleWorld& world, EntityId id) {
+        if (id == kInvalidEntityId) return false;
+        const EnemyBase* e = world.FindEnemy(id);
+        return e != nullptr && e->alive && e->hp > 0.0f;
+    }
+
+    bool HasMissingSummonSlot(BattleWorld& world) const {
+        if (!SlotAlive(world, instLeft_) || !SlotAlive(world, instRight_)) {
+            return true;
+        }
+        if (gridRow > 0 && !IsRowWater(world, gridRow - 1) && !SlotAlive(world, instUp_)) {
+            return true;
+        }
+        if (gridRow + 1 < world.GetRows() && !IsRowWater(world, gridRow + 1) &&
+            !SlotAlive(world, instDown_)) {
+            return true;
+        }
+        return false;
+    }
+
     void SpawnCrossSquad(BattleWorld& world) {
         const float leftX = std::max(kGridOffsetX + 35.0f, x - 90.0f);
         const float rightX = x + 90.0f;
-        world.SpawnEnemy("minion_mouse", gridRow, leftX, 1.0f);
-        world.SpawnEnemy("minion_mouse", gridRow, rightX, 1.0f);
-        if (gridRow > 0 && !IsRowWater(world, gridRow - 1)) {
-            world.SpawnEnemy("minion_mouse", gridRow - 1, x, 1.0f);
+        if (!SlotAlive(world, instLeft_)) {
+            instLeft_ = world.SpawnEnemy(minionId_, gridRow, leftX, 1.0f);
         }
-        if (gridRow + 1 < world.GetRows() && !IsRowWater(world, gridRow + 1)) {
-            world.SpawnEnemy("minion_mouse", gridRow + 1, x, 1.0f);
+        if (!SlotAlive(world, instRight_)) {
+            instRight_ = world.SpawnEnemy(minionId_, gridRow, rightX, 1.0f);
+        }
+        if (gridRow > 0 && !IsRowWater(world, gridRow - 1) && !SlotAlive(world, instUp_)) {
+            instUp_ = world.SpawnEnemy(minionId_, gridRow - 1, x, 1.0f);
+        }
+        if (gridRow + 1 < world.GetRows() && !IsRowWater(world, gridRow + 1) &&
+            !SlotAlive(world, instDown_)) {
+            instDown_ = world.SpawnEnemy(minionId_, gridRow + 1, x, 1.0f);
         }
         BattleEventBus::Instance().EmitSfx("snd_mouse_wave_attack", 0.75f);
     }
@@ -1894,12 +2676,17 @@ private:
     std::string defaultId_;
     std::string walkSpr_;
     std::string summonSpr_;
+    std::string minionId_;
     float baseHp_ = 720.0f;
     float dashStrikeDmg_ = 20.0f;
     bool dashing_ = true;
     int dashTicks_ = 0;
-    int summonCooldown_ = 480;
+    int summonCooldown_ = 900;
     int castingTicks_ = 0;
+    EntityId instLeft_ = kInvalidEntityId;
+    EntityId instRight_ = kInvalidEntityId;
+    EntityId instUp_ = kInvalidEntityId;
+    EntityId instDown_ = kInvalidEntityId;
 };
 
 // ============================================================================
@@ -1913,6 +2700,12 @@ public: CucumberNormalMouse() : StandardLandMouse("cucumber_normal_mouse", "spr_
 };
 class MinionMouse final : public StandardLandMouse {
 public: MinionMouse() : StandardLandMouse("minion_mouse", "spr_minion_mouse", 100.0f, 0.30f, "spr_minion_mouse_summon") {}
+};
+class WarriorMinionMouse final : public StandardLandMouse {
+public: WarriorMinionMouse() : StandardLandMouse("warrior_minion_mouse", "spr_warrior_minion_mouse", 300.0f, 0.26f, "spr_warrior_minion_mouse_summon") {}
+};
+class NarutoMinionMouse final : public StandardLandMouse {
+public: NarutoMinionMouse() : StandardLandMouse("naruto_minion_mouse", "spr_naruto_minion_mouse", 600.0f, 0.26f, "spr_naruto_minion_mouse_summon") {}
 };
 
 class LamboMouse final : public WaveBannerMouse {
@@ -1930,19 +2723,19 @@ public: WaterTaroTohoMouse() : TreasureTaroMouse("water_taro_toho_mouse", "spr_w
 };
 
 class FootballFanMouse final : public HelmetLandMouse {
-public: FootballFanMouse() : HelmetLandMouse("football_fan_mouse", "spr_football_fan_mouse_helmet", "spr_football_fan_mouse", 280.0f, 180.0f, 0.30f, false) {}
+public: FootballFanMouse() : HelmetLandMouse("football_fan_mouse", "spr_football_fan_mouse_helmet", "spr_football_fan_mouse", 280.0f, 180.0f, 0.30f, false, "spr_football_helmet") {}
 };
 class IronPanMouse final : public HelmetLandMouse {
-public: IronPanMouse() : HelmetLandMouse("iron_pan_mouse", "spr_iron_pan_mouse_helmet", "spr_iron_pan_mouse", 660.0f, 560.0f, 0.30f, true) {}
+public: IronPanMouse() : HelmetLandMouse("iron_pan_mouse", "spr_iron_pan_mouse_helmet", "spr_iron_pan_mouse", 660.0f, 560.0f, 0.30f, true, "spr_pan_helmet") {}
 };
 class RollerSkatingMouse final : public HelmetLandMouse {
-public: RollerSkatingMouse() : HelmetLandMouse("roller_skating_mouse", "spr_roller_skating_mouse_helmet", "spr_roller_skating_mouse", 810.0f, 710.0f, 0.60f, true) {}
+public: RollerSkatingMouse() : HelmetLandMouse("roller_skating_mouse", "spr_roller_skating_mouse_helmet", "spr_roller_skating_mouse", 810.0f, 710.0f, 0.60f, true, "spr_roller_helmet") {}
 };
 class AppleFootballFanMouse final : public HelmetLandMouse {
-public: AppleFootballFanMouse() : HelmetLandMouse("apple_football_fan_mouse", "spr_apple_football_fan_mouse_helmet", "spr_apple_football_fan_mouse", 400.0f, 220.0f, 0.30f, false) {}
+public: AppleFootballFanMouse() : HelmetLandMouse("apple_football_fan_mouse", "spr_apple_football_fan_mouse_helmet", "spr_apple_football_fan_mouse", 400.0f, 220.0f, 0.30f, false, "spr_football_helmet") {}
 };
 class EggIronPanMouse final : public HelmetLandMouse {
-public: EggIronPanMouse() : HelmetLandMouse("egg_iron_pan_mouse", "spr_egg_iron_pan_mouse_helmet", "spr_egg_iron_pan_mouse", 798.0f, 618.0f, 0.30f, true) {}
+public: EggIronPanMouse() : HelmetLandMouse("egg_iron_pan_mouse", "spr_egg_iron_pan_mouse_helmet", "spr_egg_iron_pan_mouse", 798.0f, 618.0f, 0.30f, true, "spr_pan_helmet") {}
 };
 
 class LandladyMouse final : public ShieldLandladyMouse {
@@ -1971,7 +2764,7 @@ class EggTropicalFishMouse final : public AmphibiousMouse {
 public: EggTropicalFishMouse() : AmphibiousMouse({"egg_tropical_fish_mouse", "spr_egg_tropical_fish_mouse", 798.0f, 618.0f, 0.0f, 0.36f, 10.0f, 90.0f, false, true, false}) {}
 };
 class ButterflyMouse final : public AmphibiousMouse {
-public: ButterflyMouse() : AmphibiousMouse({"butterfly_mouse", "spr_butterfly_mouse", 100.0f, 0.0f, 560.0f, 0.36f, 10.0f, 90.0f, false, true, false}) {}
+public: ButterflyMouse() : AmphibiousMouse({"butterfly_mouse", "spr_butterfly_mouse", 800.0f, 0.0f, 450.0f, 0.36f, 10.0f, 90.0f, false, true, false}) {}
 };
 class AssaultMouse final : public AmphibiousMouse {
 public: AssaultMouse() : AmphibiousMouse({"assault_mouse", "spr_assault_mouse", 280.0f, 180.0f, 0.0f, 0.30f, 10.0f, 90.0f, false, false, true}) {}
@@ -1986,17 +2779,17 @@ class KofSubmarineMouse final : public AmphibiousMouse {
 public: KofSubmarineMouse() : AmphibiousMouse({"kof_submarine_mouse", "spr_kof_submarine_mouse", 3000.0f, 0.0f, 0.0f, 0.72f, 50.0f, 120.0f, true, false, false}) {}
 };
 
-class TangerineSkateboardMouse final : public Phase4VaultingMouse {
-public: TangerineSkateboardMouse() : Phase4VaultingMouse("tangerine_skateboard_mouse", "spr_tangerine_skateboard_mouse_skate", "spr_tangerine_skateboard_mouse", 249.0f, 0.90f, 0.30f, false, false) {}
+class TangerineSkateboardMouse final : public SkipSkateboardMouse {
+public: TangerineSkateboardMouse() : SkipSkateboardMouse("tangerine_skateboard_mouse", "spr_tangerine_skateboard_mouse_skate", "spr_tangerine_skateboard_mouse", 249.0f, 11) {}
 };
-class OrangePrinceMouse final : public Phase4VaultingMouse {
-public: OrangePrinceMouse() : Phase4VaultingMouse("orange_prince_mouse", "spr_orange_prince_mouse_enter", "spr_orange_prince_mouse", 340.0f, 2.25f, 0.30f, false, true) {}
+class OrangePrinceMouse final : public OrangePrinceVaultMouse {
+public: OrangePrinceMouse() : OrangePrinceVaultMouse() {}
 };
-class SoarMouse final : public Phase4VaultingMouse {
-public: SoarMouse() : Phase4VaultingMouse("soar_mouse", "spr_soar_mouse", "spr_soar_mouse", 500.0f, 0.90f, 0.90f, true, false) {}
+class SoarMouse final : public PeriodicLeaperMouse {
+public: SoarMouse() : PeriodicLeaperMouse("soar_mouse", "spr_soar_mouse", 500.0f) {}
 };
-class JetMouse final : public Phase4VaultingMouse {
-public: JetMouse() : Phase4VaultingMouse("jet_mouse", "spr_jet_mouse", "spr_jet_mouse", 1190.0f, 0.90f, 0.90f, true, false) {}
+class JetMouse final : public PeriodicLeaperMouse {
+public: JetMouse() : PeriodicLeaperMouse("jet_mouse", "spr_jet_mouse", 1190.0f) {}
 };
 
 class RowboatMouse final : public RowboatRammerMouse {
@@ -2063,17 +2856,17 @@ class GiantMouse final : public GiantSmashMouse {
 public: GiantMouse() : GiantSmashMouse("giant_mouse", "spr_giant_mouse", "spr_giant_mouse", "spr_giant_mouse", 1800.0f, false) {}
 };
 class PandaMouse final : public GiantSmashMouse {
-public: PandaMouse() : GiantSmashMouse("panda_mouse", "spr_panda_mouse_has_small", "spr_panda_mouse_throw", "spr_panda_mouse", 1800.0f, true) {}
+public: PandaMouse() : GiantSmashMouse("panda_mouse", "spr_panda_mouse_has_small", "spr_panda_mouse_throw", "spr_panda_mouse", 1800.0f, true, "little_panda_mouse") {}
 };
 class WrestlerMouse final : public GiantSmashMouse {
-public: WrestlerMouse() : GiantSmashMouse("wrestler_mouse", "spr_wrestler_mouse_has_small", "spr_wrestler_mouse_throw", "spr_wrestler_mouse", 3600.0f, true) {}
+public: WrestlerMouse() : GiantSmashMouse("wrestler_mouse", "spr_wrestler_mouse_has_small", "spr_wrestler_mouse_throw", "spr_wrestler_mouse", 3600.0f, true, "little_wrestler_mouse") {}
 };
 
 class WarriorMouse final : public CrossSummonerMouse {
-public: WarriorMouse() : CrossSummonerMouse("warrior_mouse", "spr_warrior_mouse", "spr_warrior_mouse_summon", 720.0f, 20.0f) {}
+public: WarriorMouse() : CrossSummonerMouse("warrior_mouse", "spr_warrior_mouse", "spr_warrior_mouse_summon", "warrior_minion_mouse", 720.0f, 20.0f) {}
 };
 class NarutoMouse final : public CrossSummonerMouse {
-public: NarutoMouse() : CrossSummonerMouse("naruto_mouse", "spr_naruto_mouse", "spr_naruto_mouse_summon", 1680.0f, 50.0f) {}
+public: NarutoMouse() : CrossSummonerMouse("naruto_mouse", "spr_naruto_mouse", "spr_naruto_mouse_summon", "naruto_minion_mouse", 1680.0f, 50.0f) {}
 };
 
 // ============================================================================
@@ -2562,7 +3355,7 @@ public:
         }
         if (timer >= 180) {
             BossDestroyCellCards(world, gridCol, gridRow, true, true, false);
-            BattleEventBus::Instance().EmitVfx("spr_pete_claw_effect", x, y, 1.5f, 24);
+            BattleEventBus::Instance().EmitVfx("spr_pete_claw_effect", x, y, 1.5f, 10);
             hp = 0.0f;
             alive = false;
             state = EnemyState::Dead;
@@ -2812,11 +3605,11 @@ public:
             }
         } else if (phase_ == 1) {
             if (timer == 45) {
-                BattleEventBus::Instance().EmitVfx("spr_messenger_fog", x, y - 60.0f, 1.6f, 24);
-                BattleEventBus::Instance().EmitVfx("spr_messenger_fog", x - kGridCellSizeX, y - 60.0f, 1.6f, 24);
-                BattleEventBus::Instance().EmitVfx("spr_messenger_fog", x + kGridCellSizeX, y - 60.0f, 1.6f, 24);
-                BattleEventBus::Instance().EmitVfx("spr_messenger_fog", x, y - 60.0f - kGridCellSizeY, 1.6f, 24);
-                BattleEventBus::Instance().EmitVfx("spr_messenger_fog", x, y - 60.0f + kGridCellSizeY, 1.6f, 24);
+                BattleEventBus::Instance().EmitVfx("spr_messenger_fog", x, y - 60.0f, 1.6f, 135);
+                BattleEventBus::Instance().EmitVfx("spr_messenger_fog", x - kGridCellSizeX, y - 60.0f, 1.6f, 135);
+                BattleEventBus::Instance().EmitVfx("spr_messenger_fog", x + kGridCellSizeX, y - 60.0f, 1.6f, 135);
+                BattleEventBus::Instance().EmitVfx("spr_messenger_fog", x, y - 60.0f - kGridCellSizeY, 1.6f, 135);
+                BattleEventBus::Instance().EmitVfx("spr_messenger_fog", x, y - 60.0f + kGridCellSizeY, 1.6f, 135);
             }
             if (timer >= 180) {
                 for (int dc = -1; dc <= 1; ++dc) {
@@ -3064,7 +3857,7 @@ public:
     void OnDie(BattleWorld& world) override {
         (void)world;
         BattleEventBus::Instance().EmitSfx("snd_coke_bomb_explode", 0.95f);
-        BattleEventBus::Instance().EmitVfx("spr_coke_bomb_explode", x, y, 2.4f, 34);
+        BattleEventBus::Instance().EmitVfx("spr_coke_bomb_explode", x, y, 2.4f, 35);
     }
 
 protected:
@@ -3129,6 +3922,8 @@ protected:
     void UpdateOngoing(BattleWorld& world) override {
         for (size_t i = 0; i < bullets_.size();) {
             IceBullet& b = bullets_[i];
+            if (b.uid == 0u) b.uid = SpriteAnimSystem::AllocTransientProjectileKey();
+            ++b.age;
             b.x += b.moveSpeed;
             b.y -= b.cvspeed;
             b.cvspeed -= b.cgravity;
@@ -3140,12 +3935,21 @@ protected:
             if (b.x >= target.x - 10.0f && b.x <= target.x + 10.0f) {
                 HitIceBulletCell(world, b.col, b.row);
                 BattleEventBus::Instance().EmitVfx("spr_ice_residue_bullet_effect",
-                                                   b.x, b.y, 1.5f, 24);
+                                                   b.x, b.y, 1.5f, 25);
                 remove = true;
             }
             if (remove) {
                 bullets_.erase(bullets_.begin() + static_cast<long>(i));
             } else {
+                TransientProjectileVisual vis{};
+                vis.trackKey = b.uid;
+                vis.spriteName = iceForm_ ? "spr_ice_residue_bullet" : "spr_fire_residue_bullet";
+                vis.frame = (b.age / 5) % 4;
+                vis.x = b.x;
+                vis.y = b.y;
+                vis.gridRow = b.row;
+                vis.rotationRad = -(60.0f + 5.0f * static_cast<float>(b.age)) * (3.14159265f / 180.0f);
+                SpriteAnimSystem::SubmitTransientProjectile(vis);
                 ++i;
             }
         }
@@ -3217,6 +4021,8 @@ protected:
 
 private:
     struct IceBullet {
+        uint32_t uid = 0u;
+        int age = 0;
         int col = 0;
         int row = 0;
         float x = 0.0f;
@@ -3370,6 +4176,7 @@ protected:
     void UpdateOngoing(BattleWorld& world) override {
         for (size_t i = 0; i < missiles_.size();) {
             RumbleMissile& m = missiles_[i];
+            if (m.uid == 0u) m.uid = SpriteAnimSystem::AllocTransientProjectileKey();
             ++m.timer;
             bool remove = false;
             if (m.state == 0) {
@@ -3386,13 +4193,21 @@ protected:
                 m.y += 15.0f;
                 if (m.y >= tp.y) {
                     BossDestroyCellCards(world, m.targetCol, m.targetRow, false, false, false);
-                    BattleEventBus::Instance().EmitVfx("spr_arno_bullet_effect", m.x, m.y, 1.5f, 24);
+                    BattleEventBus::Instance().EmitVfx("spr_arno_bullet_effect", m.x, m.y + 22.0f, 1.8f, 50);
                     remove = true;
                 }
             }
             if (remove) {
                 missiles_.erase(missiles_.begin() + static_cast<long>(i));
             } else {
+                TransientProjectileVisual vis{};
+                vis.trackKey = m.uid;
+                vis.spriteName = "spr_rumble_missile";
+                vis.frame = ((m.state == 0) ? 0 : 4) + ((m.timer / 5) % 4);
+                vis.x = m.x;
+                vis.y = m.y;
+                vis.gridRow = m.targetRow;
+                SpriteAnimSystem::SubmitTransientProjectile(vis);
                 ++i;
             }
         }
@@ -3524,6 +4339,7 @@ protected:
 
 private:
     struct RumbleMissile {
+        uint32_t uid = 0u;
         int targetCol = 0;
         int targetRow = 0;
         float x = 0.0f;
@@ -3603,6 +4419,14 @@ protected:
             if (h.timer >= 120) {
                 holes_.erase(holes_.begin() + static_cast<long>(i));
             } else {
+                TransientProjectileVisual vis{};
+                vis.spriteName = "spr_mouse_hole";
+                vis.frame = std::min(5, h.timer / 5);
+                vis.x = h.x;
+                vis.y = h.y + 22.0f;
+                vis.gridRow = h.row;
+                vis.depthOffset = 14.0f;
+                SpriteAnimSystem::SubmitTransientProjectile(vis);
                 ++i;
             }
         }
@@ -3661,7 +4485,7 @@ protected:
                     h.timer = 0;
                     h.spawned = false;
                     holes_.push_back(h);
-                    BattleEventBus::Instance().EmitVfx("spr_mouse_hole", hp.x, hp.y, 1.8f, 60);
+                    BattleEventBus::Instance().EmitVfx("spr_mouse_hole", hp.x, hp.y, 1.8f, 45);
                     ++jumpTimes_;
                 }
                 if (t >= 479) {
@@ -3823,6 +4647,8 @@ protected:
     void UpdateOngoing(BattleWorld& world) override {
         for (size_t i = 0; i < bullets_.size();) {
             PaulBullet& b = bullets_[i];
+            if (b.uid == 0u) b.uid = SpriteAnimSystem::AllocTransientProjectileKey();
+            ++b.age;
             b.x += b.moveSpeed;
             b.y -= b.cvspeed;
             bool remove = false;
@@ -3835,15 +4661,24 @@ protected:
                 ef.col = b.targetCol;
                 ef.row = b.targetRow;
                 ef.x = tp.x + 30.0f;
-                ef.y = tp.y - 30.0f;
+                ef.y = tp.y - 8.0f;
                 ef.timer = 0;
                 effects_.push_back(ef);
-                BattleEventBus::Instance().EmitVfx("spr_pink_paul_bullet_effect", ef.x, ef.y, 1.8f, 11);
+                BattleEventBus::Instance().EmitVfx("spr_pink_paul_bullet_effect", ef.x, ef.y, 1.8f, 55);
                 remove = true;
             }
             if (remove) {
                 bullets_.erase(bullets_.begin() + static_cast<long>(i));
             } else {
+                TransientProjectileVisual vis{};
+                vis.trackKey = b.uid;
+                vis.spriteName = "spr_pink_paul_bullet";
+                vis.frame = (b.age / 5) % 4;
+                vis.x = b.x;
+                vis.y = b.y;
+                vis.gridRow = b.targetRow;
+                vis.rotationRad = std::atan2(-b.cvspeed, b.moveSpeed);
+                SpriteAnimSystem::SubmitTransientProjectile(vis);
                 ++i;
             }
         }
@@ -3867,7 +4702,7 @@ protected:
                 if (t == 1) {
                     BossDestroyCellCards(world, gridCol, gridRow, false, false, false);
                     BattleEventBus::Instance().EmitSfx("snd_enter_water", 0.85f);
-                    BattleEventBus::Instance().EmitVfx("spr_enter_water_effect", x, y + 18.0f, 2.0f, 24);
+                    BattleEventBus::Instance().EmitVfx("spr_enter_water_effect", x, y + 18.0f, 2.0f, 20);
                 }
                 if (t >= 69) {
                     ChangeState(world, BossState::Idle);
@@ -3964,6 +4799,8 @@ protected:
 
 private:
     struct PaulBullet {
+        uint32_t uid = 0u;
+        int age = 0;
         int targetCol = 0;
         int targetRow = 0;
         float x = 0.0f;
@@ -4053,11 +4890,21 @@ protected:
                 const int row = kBoomerangErase[idx][1];
                 BossDestroyCellCards(world, col, row, false, false, true);
                 const WorldPos p = world.GridToWorld(col, row);
-                BattleEventBus::Instance().EmitVfx("spr_coke_bomb_explode", p.x, p.y, 1.15f, 16);
+                BattleEventBus::Instance().EmitVfx("spr_coke_bomb_explode", p.x, p.y, 1.15f, 35);
             }
         }
         if (boomerang_.timer >= 135) {
             boomerang_.active = false;
+        } else {
+            TransientProjectileVisual vis{};
+            vis.trackKey = (static_cast<uint32_t>(id) << 4u) | 7u;
+            vis.spriteName = "spr_blonde_mary_boomerang";
+            vis.frame = 0;
+            vis.x = boomerang_.x;
+            vis.y = boomerang_.y;
+            vis.gridRow = gridRow;
+            vis.rotationRad = 5.0f * static_cast<float>(boomerang_.timer) * (3.14159265f / 180.0f);
+            SpriteAnimSystem::SubmitTransientProjectile(vis);
         }
     }
 
@@ -4270,6 +5117,7 @@ protected:
     void UpdateOngoing(BattleWorld& world) override {
         for (size_t i = 0; i < missiles_.size();) {
             PeteMissile& m = missiles_[i];
+            if (m.uid == 0u) m.uid = SpriteAnimSystem::AllocTransientProjectileKey();
             ++m.timer;
             bool remove = false;
             if (m.state == 0) {
@@ -4286,13 +5134,21 @@ protected:
                 m.y += 15.0f;
                 if (m.y >= tp.y) {
                     BossDestroyCellCards(world, m.col, m.row, false, true, false);
-                    BattleEventBus::Instance().EmitVfx("spr_arno_bullet_effect", m.x, m.y, 1.5f, 24);
+                    BattleEventBus::Instance().EmitVfx("spr_arno_bullet_effect", m.x, m.y + 22.0f, 1.8f, 50);
                     remove = true;
                 }
             }
             if (remove) {
                 missiles_.erase(missiles_.begin() + static_cast<long>(i));
             } else {
+                TransientProjectileVisual vis{};
+                vis.trackKey = m.uid;
+                vis.spriteName = "spr_pete_bullet";
+                vis.frame = (m.state == 0) ? 0 : 1;
+                vis.x = m.x;
+                vis.y = m.y;
+                vis.gridRow = m.row;
+                SpriteAnimSystem::SubmitTransientProjectile(vis);
                 ++i;
             }
         }
@@ -4457,6 +5313,7 @@ protected:
 
 private:
     struct PeteMissile {
+        uint32_t uid = 0u;
         int col = 0;
         int row = 0;
         float x = 0.0f;
@@ -4533,6 +5390,7 @@ protected:
     void UpdateOngoing(BattleWorld& world) override {
         for (size_t i = 0; i < ghosts_.size();) {
             Ghost& g = ghosts_[i];
+            if (g.uid == 0u) g.uid = SpriteAnimSystem::AllocTransientProjectileKey();
             ++g.timer;
             bool remove = false;
             if (g.phase == 0) {
@@ -4551,7 +5409,7 @@ protected:
                     const EntityId eid = world.SpawnEnemy("ghost_mouse", g.row, g.x, 1.0f);
                     if (EnemyBase* e = world.FindEnemy(eid)) {
                         e->x = g.x;
-                        e->y = world.GridToWorld(0, g.row).y + 33.0f;
+                        e->y = world.GridToWorld(0, g.row).y;
                         e->gridRow = g.row;
                     }
                     remove = true;
@@ -4560,6 +5418,14 @@ protected:
             if (remove) {
                 ghosts_.erase(ghosts_.begin() + static_cast<long>(i));
             } else {
+                TransientProjectileVisual vis{};
+                vis.trackKey = g.uid;
+                vis.spriteName = "spr_messenger_ignis_fatuus";
+                vis.frame = (g.timer / 5) % 25;
+                vis.x = g.x;
+                vis.y = g.y;
+                vis.gridRow = g.row;
+                SpriteAnimSystem::SubmitTransientProjectile(vis);
                 ++i;
             }
         }
@@ -4748,6 +5614,7 @@ protected:
 
 private:
     struct Ghost {
+        uint32_t uid = 0u;
         float x = 0.0f;
         float y = 0.0f;
         float yMove = 0.0f;
@@ -4946,7 +5813,7 @@ protected:
                     y += yMove_;
                 }
                 if (t == 120) {
-                    BattleEventBus::Instance().EmitVfx("spr_baron_needle", x + 30.0f, y - 95.0f, 1.8f, 24);
+                    BattleEventBus::Instance().EmitVfx("spr_baron_needle", x + 30.0f, y - 95.0f, 1.8f, 105);
                 }
                 if (t == 230) {
                     ApplyNeedleDrain(world);
@@ -4979,7 +5846,7 @@ protected:
                     bladeActive_ = true;
                     bladeType_ = tType_;
                     bladeTimer_ = 0;
-                    BattleEventBus::Instance().EmitVfx("spr_baron_blade", x - 90.0f, y - 20.0f, 1.8f, 34);
+                    BattleEventBus::Instance().EmitVfx("spr_baron_blade", x - 90.0f, y - 20.0f, 1.8f, 35);
                 }
                 if (t >= 169) {
                     jumpTimes_ = 0;
@@ -5042,7 +5909,7 @@ private:
                         continue;
                     }
                     HealBoss(0.035f);
-                    BattleEventBus::Instance().EmitVfx("spr_mouse_heal_effect", c->x, c->y, 1.5f, 24);
+                    BattleEventBus::Instance().EmitVfx("spr_mouse_heal_effect", c->x, c->y, 1.5f, 75);
                     if (c->cardId == "player") {
                         BossDamagePlayerToTen(world, c);
                     } else {
@@ -5060,13 +5927,13 @@ private:
             const EntityId mid = world.SpawnEnemy("mummy_mouse", targetRow_, tp.x, 1.0f);
             if (EnemyBase* me = world.FindEnemy(mid)) {
                 me->x = tp.x;
-                me->y = tp.y + 33.0f;
+                me->y = tp.y;
                 me->gridCol = targetCol_;
                 me->gridRow = targetRow_;
             }
         } else {
             HealBoss(0.035f);
-            BattleEventBus::Instance().EmitVfx("spr_mouse_heal_effect", x, y - 28.0f, 1.5f, 24);
+            BattleEventBus::Instance().EmitVfx("spr_mouse_heal_effect", x, y - 28.0f, 1.5f, 75);
         }
     }
 
@@ -5415,7 +6282,7 @@ private:
             } else {
                 e->hp = e->maxHp;
             }
-            BattleEventBus::Instance().EmitVfx("spr_mouse_heal_effect", e->x, e->y - 45.0f, 1.5f, 24);
+            BattleEventBus::Instance().EmitVfx("spr_mouse_heal_effect", e->x, e->y - 45.0f, 1.5f, 75);
         }
     }
 
@@ -5497,6 +6364,10 @@ FVM_REGISTER_ENEMY("airbrone_explosive_mouse", AirbroneExplosiveMouse);
 FVM_REGISTER_ENEMY("priest_mouse", PriestMouse);
 FVM_REGISTER_ENEMY("pope_mouse", PopeMouse);
 FVM_REGISTER_ENEMY("wrestler_mouse", WrestlerMouse);
+FVM_REGISTER_ENEMY("little_panda_mouse", LittlePandaMouse);
+FVM_REGISTER_ENEMY("little_wrestler_mouse", LittleWrestlerMouse);
+FVM_REGISTER_ENEMY("warrior_minion_mouse", WarriorMinionMouse);
+FVM_REGISTER_ENEMY("naruto_minion_mouse", NarutoMinionMouse);
 
 // 18 BOSSes
 FVM_REGISTER_ENEMY("ice_residue", IceResidueBoss);
@@ -5576,6 +6447,10 @@ void RegisterPhase4EnemiesA() {
     reg.RegisterEnemy("priest_mouse", []() { return std::make_unique<PriestMouse>(); });
     reg.RegisterEnemy("pope_mouse", []() { return std::make_unique<PopeMouse>(); });
     reg.RegisterEnemy("wrestler_mouse", []() { return std::make_unique<WrestlerMouse>(); });
+    reg.RegisterEnemy("little_panda_mouse", []() { return std::make_unique<LittlePandaMouse>(); });
+    reg.RegisterEnemy("little_wrestler_mouse", []() { return std::make_unique<LittleWrestlerMouse>(); });
+    reg.RegisterEnemy("warrior_minion_mouse", []() { return std::make_unique<WarriorMinionMouse>(); });
+    reg.RegisterEnemy("naruto_minion_mouse", []() { return std::make_unique<NarutoMinionMouse>(); });
 
     // 7 BOSS sub-entities (not in enemies.json)
     reg.RegisterEnemy("ice_residue_ball", []() { return std::make_unique<IceResidueBallEnemy>(); });

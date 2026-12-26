@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -18,6 +21,163 @@ std::vector<std::pair<int, int>> g_pendingDynamicFog;
 
 // Cells requested through world.SpawnMapObject("snowstorm", col, row), consumed by StepSnow.
 std::vector<std::pair<int, int>> g_pendingDynamicSnowstorms;
+
+// Accumulated siphoned flame per FaceCookieTotem ((col << 8) | row), breeds at >= 500.
+std::unordered_map<int, int> g_faceCookieSiphonedFlame;
+
+// Active snail_mouse_mucus ground decals rendered at 1.8x scale by MapHazardSystem::Render
+// (cleaned automatically via ~SnailMucusMapObject RAII destructor and ResetForLevel).
+struct ActiveMucusVisual {
+    uint64_t token = 0;
+    const BattleWorld* world = nullptr;
+    int col = 0;
+    int row = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    int frame = 0;
+    float alpha = 1.0f;
+    bool boostActive = true;
+};
+uint64_t g_nextMucusVisualToken = 1;
+std::vector<ActiveMucusVisual> g_activeMucusVisuals;
+
+struct ActiveLavaObjectEntry {
+    uint64_t token = 0;
+    const BattleWorld* world = nullptr;
+    int col = 0;
+    int row = 0;
+};
+uint64_t g_nextLavaObjToken = 1;
+std::vector<ActiveLavaObjectEntry> g_activeLavaObjects;
+
+// Per-world surface 2x moveSpeedModify tracker (obj_enemy_parent/Step_2.gml:43-60:
+// enemies on obj_lava or obj_mucus receive 2x moveSpeedModify and revert cleanly on exit,
+// composing multiplicatively without clobbering Witch Shaman 2.2x / Awaken Medusa 1.5x buffs).
+struct WorldSurfaceSpeedState {
+    uint64_t lastTick = UINT64_MAX;
+    std::unordered_set<EntityId> boostedIds;
+    std::vector<std::pair<int, int>> lavaCells;
+    std::vector<std::pair<int, int>> mucusCells;
+};
+std::unordered_map<const BattleWorld*, WorldSurfaceSpeedState> g_surfaceSpeedStates;
+
+bool ContainsCellCoord(const std::vector<std::pair<int, int>>& cells, int col, int row) {
+    for (const auto& kv : cells) {
+        if (kv.first == col && kv.second == row) {
+            return true;
+        }
+    }
+    return false;
+}
+
+WorldSurfaceSpeedState& PrepareSurfaceSpeedTick(const BattleWorld& world) {
+    WorldSurfaceSpeedState& st = g_surfaceSpeedStates[&world];
+    const uint64_t now = world.GetBattleTick();
+    if (st.lastTick != UINT64_MAX && now < st.lastTick) {
+        st.boostedIds.clear();
+        st.lavaCells.clear();
+        st.mucusCells.clear();
+    }
+    if (st.lastTick != now) {
+        st.lavaCells.clear();
+        st.mucusCells.clear();
+        st.lastTick = now;
+    }
+    return st;
+}
+
+void RecordActiveLavaBoostCell(const BattleWorld& world, int col, int row) {
+    WorldSurfaceSpeedState& st = PrepareSurfaceSpeedTick(world);
+    if (!ContainsCellCoord(st.lavaCells, col, row)) {
+        st.lavaCells.emplace_back(col, row);
+    }
+}
+
+void RecordActiveMucusBoostCell(const BattleWorld& world, int col, int row) {
+    WorldSurfaceSpeedState& st = PrepareSurfaceSpeedTick(world);
+    if (!ContainsCellCoord(st.mucusCells, col, row)) {
+        st.mucusCells.emplace_back(col, row);
+    }
+}
+
+void SyncWorldSurfaceSpeedBoosts(BattleWorld& world) {
+    WorldSurfaceSpeedState& st = PrepareSurfaceSpeedTick(world);
+    std::unordered_set<EntityId> seenAlive;
+    seenAlive.reserve(world.GetEnemies().size());
+
+    for (const auto& up : world.GetEnemies()) {
+        EnemyBase* e = up.get();
+        if (e == nullptr || !e->alive || e->hp <= 0.0f) {
+            continue;
+        }
+        seenAlive.insert(e->id);
+
+        const int er = (e->gridRow >= 0 && e->gridRow < world.GetRows())
+                           ? e->gridRow
+                           : world.WorldToGrid(e->x, e->y).row;
+        const float rowCenterY = (er >= 0 && er < world.GetRows())
+                                     ? world.GridToWorld(0, er).y
+                                     : e->y;
+        const GridCoord xgc = world.WorldToGrid(e->x, rowCenterY);
+        const int ec = xgc.valid ? xgc.col : e->gridCol;
+
+        bool onLava = false;
+        bool onMucus = false;
+        if (world.IsInsideGrid(ec, er)) {
+            const GridCell* cell = world.GetCell(ec, er);
+            onLava = (cell != nullptr && cell->terrain == TerrainType::Lava) ||
+                     ContainsCellCoord(st.lavaCells, ec, er);
+            if (!onLava) {
+                for (const auto& lv : g_activeLavaObjects) {
+                    if (lv.world == &world && lv.col == ec && lv.row == er) {
+                        onLava = true;
+                        break;
+                    }
+                }
+            }
+            onMucus = ContainsCellCoord(st.mucusCells, ec, er);
+            if (!onMucus) {
+                for (const auto& mv : g_activeMucusVisuals) {
+                    if (mv.world == &world && mv.boostActive && mv.col == ec && mv.row == er) {
+                        onMucus = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Upstream obj_enemy_parent/Step_2.gml:43-60:
+        // - obj_lava boosts non-underground enemies by 2x
+        // - obj_mucus boosts ground (non-Air, non-Underground) enemies by 2x
+        const bool lavaEligible = onLava && (e->feature != TargetFeature::Underground);
+        const bool mucusEligible = onMucus &&
+                                   (e->feature != TargetFeature::Air) &&
+                                   (e->feature != TargetFeature::Underground);
+        const bool wantBoost = lavaEligible || mucusEligible;
+        const bool hasBoost = (st.boostedIds.find(e->id) != st.boostedIds.end());
+
+        if (wantBoost && !hasBoost) {
+            e->moveSpeedModify *= 2.0f;
+            st.boostedIds.insert(e->id);
+        } else if (!wantBoost && hasBoost) {
+            if (e->moveSpeedModify >= 1.95f) {
+                e->moveSpeedModify *= 0.5f;
+            }
+            if (std::fabs(e->moveSpeedModify - 1.0f) < 0.02f) {
+                e->moveSpeedModify = 1.0f;
+            }
+            st.boostedIds.erase(e->id);
+        }
+    }
+
+    for (auto it = st.boostedIds.begin(); it != st.boostedIds.end();) {
+        if (seenAlive.find(*it) == seenAlive.end()) {
+            it = st.boostedIds.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
 
 constexpr int kSnowstormSpriteFrames = 30;
 constexpr int kSnowstormAnimDelay = 5;
@@ -50,7 +210,7 @@ bool CellHasLavaProtector(const BattleWorld& world, int col, int row) {
 }
 
 bool IsUnderseaNativeCard(const BattleWorld& world, const CardBase& card) {
-    if (card.invincible) return true;
+    if (card.invincible || card.layer == CardLayer::Floating) return true;
     const std::string& id = card.cardId;
     if (id == "soda_bubble" || id == "coal_starfish" || id == "curry_lobster_cannon" ||
         id == "takoyaki" || id == "horseshoe_crab_bread" || id == "water_tea_cup" ||
@@ -89,6 +249,7 @@ bool IsHeavyOrBossEnemy(const EnemyBase& e) {
 
 void StepLavaCellLogic(BattleWorld& world, int col, int row, int tickTimer, bool& outHasBurnTarget) {
     outHasBurnTarget = false;
+    RecordActiveLavaBoostCell(world, col, row);
     const bool cellProtected = CellHasLavaProtector(world, col, row);
 
     EntityId scorchTargetId = kInvalidEntityId;
@@ -98,7 +259,13 @@ void StepLavaCellLogic(BattleWorld& world, int col, int row, int tickTimer, bool
         if (!c || !c->alive || c->hp <= 0.0f) continue;
         if (c->gridCol != col || c->gridRow != row) continue;
         outHasBurnTarget = true;
-        if (cellProtected || c->invincible || IsLavaImmuneCardId(c->cardId)) continue;
+        if (cellProtected || c->invincible || c->layer == CardLayer::Floating ||
+            IsLavaImmuneCardId(c->cardId)) {
+            continue;
+        }
+        if (c->cardId == "player" && c->hp <= 10.0f) {
+            continue;
+        }
         const int prio = (c->layer == CardLayer::Base) ? 0
                        : (c->layer == CardLayer::Overlay) ? 1
                        : (c->layer == CardLayer::Main) ? 2 : 3;
@@ -133,7 +300,7 @@ void StepLavaCellLogic(BattleWorld& world, int col, int row, int tickTimer, bool
         if (CardBase* scorchTarget = world.FindCard(scorchTargetId)) {
             scorchTarget->OnDamaged(world, 10.0f);
             const WorldPos wp = world.GridToWorld(col, row);
-            BattleEventBus::Instance().EmitVfx("spr_lava_burn_effect", wp.x, wp.y + 15.0f, 1.8f, 20);
+            BattleEventBus::Instance().EmitVfx("spr_lava_burn_effect", wp.x, wp.y + 15.0f, 1.8f, 40);
         }
     }
 }
@@ -269,6 +436,18 @@ void RemoveCardImmediately(BattleWorld& world, CardBase* card) {
 
 class LavaMapObject : public MapObjectBase {
 public:
+    ~LavaMapObject() override {
+        if (lavaToken_ != 0) {
+            g_activeLavaObjects.erase(
+                std::remove_if(g_activeLavaObjects.begin(), g_activeLavaObjects.end(),
+                               [tok = lavaToken_](const ActiveLavaObjectEntry& e) {
+                                   return e.token == tok;
+                               }),
+                g_activeLavaObjects.end());
+            lavaToken_ = 0;
+        }
+    }
+
     void OnCreate(BattleWorld& world) override {
         depth = 232.0f - static_cast<float>(gridRow) * 20.0f;
         if (GridCell* cell = world.GetCellMutable(gridCol, gridRow)) {
@@ -276,12 +455,17 @@ public:
                 cell->terrain = TerrainType::Lava;
             }
         }
+        lavaToken_ = g_nextLavaObjToken++;
+        g_activeLavaObjects.push_back({lavaToken_, &world, gridCol, gridRow});
+        RecordActiveLavaBoostCell(world, gridCol, gridRow);
+        SyncWorldSurfaceSpeedBoosts(world);
     }
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused()) return;
         ++timer_;
         StepLavaCellLogic(world, gridCol, gridRow, timer_, burning_);
+        SyncWorldSurfaceSpeedBoosts(world);
     }
 
     void OnDraw(IRenderBackend& renderer) const override {
@@ -299,6 +483,7 @@ public:
     }
 
 private:
+    uint64_t lavaToken_ = 0;
     int timer_ = 0;
     bool burning_ = false;
 };
@@ -326,7 +511,7 @@ public:
                 if (hp_ <= 0.0f) {
                     ReleaseCell(world);
                     alive = false;
-                    BattleEventBus::Instance().EmitVfx("spr_place_effect", x, y, 1.8f, 16);
+                    BattleEventBus::Instance().EmitVfx("spr_place_effect", x, y, 1.8f, 20);
                     return;
                 }
             }
@@ -423,7 +608,7 @@ public:
                 cell->hasHole = false;
             }
             BattleEventBus::Instance().EmitSfx("snd_wooden_cork", 0.85f);
-            BattleEventBus::Instance().EmitVfx("spr_place_effect", x, y, 1.7f, 16);
+            BattleEventBus::Instance().EmitVfx("spr_place_effect", x, y, 1.7f, 20);
             RemoveCardImmediately(world, world.FindCard(corkId));
             alive = false;
             return;
@@ -583,6 +768,7 @@ public:
             if (!c || !c->alive || c->hp <= 0.0f) continue;
             if (c->gridCol != gridCol || c->gridRow != gridRow) continue;
             if (IsUnderseaNativeCard(world, *c)) continue;
+            if (c->cardId == "player" && c->hp <= std::max(2.0f, 0.05f * c->maxHp)) continue;
             decayIds.push_back(c->id);
         }
         for (EntityId cid : decayIds) {
@@ -645,6 +831,104 @@ public:
     }
 };
 
+// Authentic upstream obj_snail_mouse_mucus + obj_mucus:
+// - Placed at (targetCol, targetRow) with y = cellY + 10, scale = 1.8x
+// - "start" state lasts 30 * 60 = 1800 frames: frames 0..5 over first 30 ticks, then holds frame 5;
+//   grants 2x moveSpeedModify to ground enemies on (gridCol, gridRow)
+// - "drop" state destroys the 2x speed zone and fades alpha -= 0.1 per tick until 0.
+class SnailMucusMapObject : public MapObjectBase {
+public:
+    ~SnailMucusMapObject() override {
+        UnregisterVisual();
+    }
+
+    void OnCreate(BattleWorld& world) override {
+        const WorldPos wp = world.GridToWorld(gridCol, gridRow);
+        x = wp.x;
+        y = wp.y + 10.0f;
+        depth = 226.0f - static_cast<float>(gridRow) * 20.0f;
+        timer_ = 0;
+        frame_ = 0;
+        alpha_ = 1.0f;
+        dropPhase_ = false;
+        visualToken_ = g_nextMucusVisualToken++;
+        g_activeMucusVisuals.push_back(
+            {visualToken_, &world, gridCol, gridRow, x, y, frame_, alpha_, true});
+        RecordActiveMucusBoostCell(world, gridCol, gridRow);
+        SyncWorldSurfaceSpeedBoosts(world);
+    }
+
+    void OnStep(BattleWorld& world) override {
+        if (world.IsPaused() || !alive) return;
+        ++timer_;
+        if (!dropPhase_) {
+            frame_ = (timer_ <= 29) ? ((timer_ / 5) % 6) : 5;
+            alpha_ = 1.0f;
+            if (timer_ >= 30 * 60) {
+                timer_ = 0;
+                dropPhase_ = true;
+            } else {
+                RecordActiveMucusBoostCell(world, gridCol, gridRow);
+            }
+        } else {
+            frame_ = 5;
+            alpha_ -= 0.1f;
+            if (alpha_ <= 0.0f) {
+                alpha_ = 0.0f;
+                alive = false;
+                UnregisterVisual();
+                SyncWorldSurfaceSpeedBoosts(world);
+                return;
+            }
+        }
+        SyncVisual();
+        SyncWorldSurfaceSpeedBoosts(world);
+    }
+
+    void OnDraw(IRenderBackend& renderer) const override {
+        if (alpha_ <= 0.01f) return;
+        SpriteDrawCmd cmd{};
+        cmd.x = x;
+        cmd.y = y;
+        cmd.w = kGridCellSizeX * 0.86f;
+        cmd.h = kGridCellSizeY * 0.56f;
+        cmd.originX = 0.5f;
+        cmd.originY = 0.5f;
+        cmd.depth = depth;
+        cmd.color = ColorRGBA{0.76f, 0.90f, 0.42f, 0.52f * alpha_};
+        renderer.Submit(cmd);
+    }
+
+private:
+    void SyncVisual() const {
+        for (auto& v : g_activeMucusVisuals) {
+            if (v.token == visualToken_) {
+                v.frame = frame_;
+                v.alpha = alpha_;
+                v.boostActive = !dropPhase_;
+                return;
+            }
+        }
+    }
+
+    void UnregisterVisual() {
+        if (visualToken_ == 0) return;
+        g_activeMucusVisuals.erase(
+            std::remove_if(g_activeMucusVisuals.begin(), g_activeMucusVisuals.end(),
+                           [tok = visualToken_](const ActiveMucusVisual& v) {
+                               return v.token == tok;
+                           }),
+            g_activeMucusVisuals.end());
+        visualToken_ = 0;
+    }
+
+    uint64_t visualToken_ = 0;
+    int timer_ = 0;
+    int frame_ = 0;
+    float alpha_ = 1.0f;
+    bool dropPhase_ = false;
+};
+
 FVM_REGISTER_MAP_OBJECT("lava", LavaMapObject);
 FVM_REGISTER_MAP_OBJECT("obstacle", ObstacleMapObject);
 FVM_REGISTER_MAP_OBJECT("wind_tunnel", WindTunnelMapObject);
@@ -657,6 +941,7 @@ FVM_REGISTER_MAP_OBJECT("fog", FogMapObject);
 FVM_REGISTER_MAP_OBJECT("sandstorm", SandstormMapObject);
 FVM_REGISTER_MAP_OBJECT("tornado", TornadoMapObject);
 FVM_REGISTER_MAP_OBJECT("snowstorm", SnowstormMapObject);
+FVM_REGISTER_MAP_OBJECT("snail_mouse_mucus", SnailMucusMapObject);
 
 } // namespace
 
@@ -674,6 +959,7 @@ void RegisterAllMapObjects() {
     reg.RegisterMapObject("sandstorm", []() { return std::make_unique<SandstormMapObject>(); });
     reg.RegisterMapObject("tornado", []() { return std::make_unique<TornadoMapObject>(); });
     reg.RegisterMapObject("snowstorm", []() { return std::make_unique<SnowstormMapObject>(); });
+    reg.RegisterMapObject("snail_mouse_mucus", []() { return std::make_unique<SnailMucusMapObject>(); });
 }
 
 // ============================================================================
@@ -755,6 +1041,7 @@ void MapHazardSystem::ResetForLevel(
         }
     }
     faceCookies_.clear();
+    g_faceCookieSiphonedFlame.clear();
     campAmbushIntervalTicks_ = 0;
 
     tornadoRules_.clear();
@@ -771,6 +1058,7 @@ void MapHazardSystem::ResetForLevel(
     snowstormIntervalTicks_ = 0;
     snowstormTimer_ = 0;
     g_pendingDynamicSnowstorms.clear();
+    g_surfaceSpeedStates.clear();
     enemySpawnRules_.clear();
 
     // 1. Mirror authored grid initialObjects & terrain hazards from LevelConfig
@@ -948,7 +1236,7 @@ void MapHazardSystem::SpawnTornado(int startCol, int startRow, float xSpeedPx, f
     th.ySpeedPx = ySpeedPx;
     th.x = kGridOffsetX + (th.gridColF + 0.5f) * kGridCellSizeX;
     th.y = kGridOffsetY + (th.gridRowF + 0.9f) * kGridCellSizeY;
-    th.alpha = 0.12f;
+    th.alpha = 0.04f;
     th.state = TornadoState::Appear;
     th.alive = true;
     tornadoes_.push_back(std::move(th));
@@ -1019,9 +1307,9 @@ void MapHazardSystem::SpawnInitialSandstormColumns(int count) {
     for (int c = mapCols_; c < mapCols_ + 2; ++c) {
         SpawnSandstormColumn(c);
     }
-    const int n = std::clamp(count, 1, std::max(1, mapCols_ - 1));
+    const int n = std::clamp(count, 1, std::max(1, mapCols_));
     for (int i = 0; i < n; ++i) {
-        if (sandstormLeftCol_ > 1) {
+        if (sandstormLeftCol_ > 0) {
             --sandstormLeftCol_;
             SpawnSandstormColumn(sandstormLeftCol_);
         }
@@ -1591,6 +1879,7 @@ void MapHazardSystem::StepGridTiles(BattleWorld& world) {
 
         switch (t.kind) {
             case GridTileKind::Lava: {
+                RecordActiveLavaBoostCell(world, t.col, t.row);
                 if (t.fromInitialObject) {
                     // Damage already executed by LavaMapObject::OnStep; update burn visual flag only.
                     t.activeVisual = false;
@@ -1648,7 +1937,7 @@ void MapHazardSystem::StepGridTiles(BattleWorld& world) {
                                         cell->terrain = t.savedTerrain;
                                     }
                                 }
-                                BattleEventBus::Instance().EmitVfx("spr_place_effect", t.x, t.y, 1.8f, 16);
+                                BattleEventBus::Instance().EmitVfx("spr_place_effect", t.x, t.y, 1.8f, 20);
                                 t.alive = false;
                                 break;
                             }
@@ -1696,7 +1985,7 @@ void MapHazardSystem::StepGridTiles(BattleWorld& world) {
                         cell->hasHole = false;
                     }
                     BattleEventBus::Instance().EmitSfx("snd_wooden_cork", 0.85f);
-                    BattleEventBus::Instance().EmitVfx("spr_place_effect", t.x, t.y, 1.7f, 16);
+                    BattleEventBus::Instance().EmitVfx("spr_place_effect", t.x, t.y, 1.7f, 20);
                     RemoveCardImmediately(world, world.FindCard(corkId));
                     t.alive = false;
                 }
@@ -1719,7 +2008,8 @@ void MapHazardSystem::StepGridTiles(BattleWorld& world) {
                         const CardBase* c = up.get();
                         if (!c || !c->alive || c->hp <= 0.0f) continue;
                         if (c->gridCol == t.col && c->gridRow == t.row &&
-                            c->cardId != "cotton_candy" && c->layer != CardLayer::Floating && !c->invincible) {
+                            c->cardId != "player" && c->cardId != "cotton_candy" &&
+                            c->layer != CardLayer::Floating && !c->invincible) {
                             dropIds.push_back(c->id);
                         }
                     }
@@ -1760,6 +2050,7 @@ void MapHazardSystem::StepGridTiles(BattleWorld& world) {
     tiles_.erase(std::remove_if(tiles_.begin(), tiles_.end(),
                                 [](const TrackedGridTile& t) { return !t.alive; }),
                  tiles_.end());
+    SyncWorldSurfaceSpeedBoosts(world);
 }
 
 void MapHazardSystem::StepVolcanicEvents(BattleWorld& world) {
@@ -1783,6 +2074,9 @@ void MapHazardSystem::StepVolcanicEvents(BattleWorld& world) {
                         continue;
                     }
                     SpawnMouseHole(c, r, false);
+                    const WorldPos hp = CellCenterWorld(c, r);
+                    BattleEventBus::Instance().EmitSfx("snd_place1", 0.65f);
+                    BattleEventBus::Instance().EmitVfx("spr_place_effect", hp.x, hp.y + 12.0f, 1.6f, 20);
                     break;
                 }
             }
@@ -1813,7 +2107,7 @@ void MapHazardSystem::StepVolcanicEvents(BattleWorld& world) {
                 fb.state = 2;
                 fb.timer = 0;
                 BattleEventBus::Instance().EmitSfx("snd_fire_hit", 0.72f);
-                BattleEventBus::Instance().EmitVfx("spr_vajra_lava_effect", fb.x, fb.y - 24.0f, 1.8f, 22);
+                BattleEventBus::Instance().EmitVfx("spr_vajra_lava_effect", fb.x, fb.y - 24.0f, 1.8f, 30);
 
                 if (!CellHasLavaProtector(world, fb.targetCol, fb.targetRow)) {
                     if (CardBase* hit = world.FindFrontmostCardInCell(fb.targetCol, fb.targetRow)) {
@@ -2007,10 +2301,10 @@ void MapHazardSystem::StepFog(BattleWorld& world) {
         }
 
         const float targetAlpha = (fp.lightLevel == 2) ? 0.0f
-                                : (fp.lightLevel == 1) ? 0.48f
+                                : (fp.lightLevel == 1) ? 0.75f
                                                        : 0.92f;
         if (fp.alpha > targetAlpha) {
-            fp.alpha = std::max(targetAlpha, fp.alpha - 0.08f);
+            fp.alpha = std::max(targetAlpha, fp.alpha - 0.05f);
         } else if (fp.alpha < targetAlpha) {
             fp.alpha = std::min(targetAlpha, fp.alpha + 0.05f);
         }
@@ -2020,7 +2314,7 @@ void MapHazardSystem::StepFog(BattleWorld& world) {
                 fp.x += 50.0f;
             }
         } else if (fp.x > fp.homeX) {
-            fp.x = std::max(fp.homeX, fp.x - 4.0f);
+            fp.x = std::max(fp.homeX, fp.x - 3.0f);
         }
     }
 }
@@ -2102,7 +2396,16 @@ void MapHazardSystem::StepFloatingIsland(BattleWorld& world) {
                 p.x += dx;
                 p.y += dy;
 
-                // Carry cards riding inside the platform bounds
+                // Carry cards & player character riding inside the platform bounds atomically
+                struct MovedPlatformCard {
+                    CardBase* card = nullptr;
+                    int prevCol = 0;
+                    int prevRow = 0;
+                    int newCol = 0;
+                    int newRow = 0;
+                    int layerIdx = 0;
+                };
+                std::vector<MovedPlatformCard> movedCards;
                 for (const auto& up : world.GetCards()) {
                     CardBase* c = up.get();
                     if (!c || !c->alive || c->hp <= 0.0f) continue;
@@ -2114,18 +2417,27 @@ void MapHazardSystem::StepFloatingIsland(BattleWorld& world) {
                         c->y += dy;
                         const GridCoord ngc = world.WorldToGrid(c->x, c->y);
                         if (ngc.valid && (ngc.col != prevCol || ngc.row != prevRow)) {
-                            const int layerIdx = static_cast<int>(c->layer);
-                            if (GridCell* oldCell = world.GetCellMutable(prevCol, prevRow)) {
-                                if (oldCell->cardLayers[static_cast<size_t>(layerIdx)] == c->id) {
-                                    oldCell->cardLayers[static_cast<size_t>(layerIdx)] = kInvalidEntityId;
-                                }
-                            }
-                            if (GridCell* newCell = world.GetCellMutable(ngc.col, ngc.row)) {
-                                newCell->cardLayers[static_cast<size_t>(layerIdx)] = c->id;
-                            }
-                            c->gridCol = ngc.col;
-                            c->gridRow = ngc.row;
+                            movedCards.push_back({c, prevCol, prevRow, ngc.col, ngc.row,
+                                                  static_cast<int>(c->layer)});
                         }
+                    }
+                }
+                for (const auto& mc : movedCards) {
+                    if (GridCell* oldCell = world.GetCellMutable(mc.prevCol, mc.prevRow)) {
+                        if (oldCell->cardLayers[static_cast<size_t>(mc.layerIdx)] == mc.card->id) {
+                            oldCell->cardLayers[static_cast<size_t>(mc.layerIdx)] = kInvalidEntityId;
+                        }
+                    }
+                }
+                for (const auto& mc : movedCards) {
+                    if (GridCell* newCell = world.GetCellMutable(mc.newCol, mc.newRow)) {
+                        newCell->cardLayers[static_cast<size_t>(mc.layerIdx)] = mc.card->id;
+                    }
+                    mc.card->gridCol = mc.newCol;
+                    mc.card->gridRow = mc.newRow;
+                    if (mc.newRow != mc.prevRow) {
+                        mc.card->depth = -(static_cast<float>(mc.newRow) * 45.0f) -
+                                         static_cast<float>(mc.layerIdx) * 2.0f;
                     }
                 }
 
@@ -2201,7 +2513,8 @@ void MapHazardSystem::StepFloatingIsland(BattleWorld& world) {
                         const CardBase* c = up.get();
                         if (!c || !c->alive || c->hp <= 0.0f) continue;
                         if (c->gridCol == gc.col && c->gridRow == gc.row &&
-                            !c->invincible && c->cardId != "cotton_candy" &&
+                            !c->invincible && c->cardId != "player" &&
+                            c->cardId != "cotton_candy" &&
                             c->layer != CardLayer::Floating) {
                             dropIds.push_back(c->id);
                         }
@@ -2276,6 +2589,7 @@ void MapHazardSystem::StepUndersea(BattleWorld& world) {
         if (!world.IsInsideGrid(c->gridCol, c->gridRow)) continue;
         if (IsUnderseaNativeCard(world, *c)) continue;
         if (CellHasSodaBubbleProtection(world, c->gridCol, c->gridRow)) continue;
+        if (c->cardId == "player" && c->hp <= std::max(2.0f, 0.05f * c->maxHp)) continue;
 
         const size_t idx = static_cast<size_t>(c->gridRow * world.GetCols() + c->gridCol);
         if (idx < drowningCellFlags_.size()) {
@@ -2334,55 +2648,67 @@ void MapHazardSystem::StepUndersea(BattleWorld& world) {
 
 void MapHazardSystem::StepExploreCamp(BattleWorld& world) {
     lastWorld_ = &world;
+    auto spawnFaceCookieInAllowedCols = [&](bool isNightMode) -> bool {
+        // Upstream v3.0.1 fix: face_cookie only spawns/breeds in cols 3 .. mapCols - 2
+        // (never in the 9th column / 0-indexed col 8!).
+        if (world.GetCols() < 2) return false;
+        const int maxC = std::max(0, world.GetCols() - 2);
+        const int minC = std::min(3, maxC);
+        for (int tries = 0; tries < 30; ++tries) {
+            const int c = RandRange(minC, maxC);
+            const int r = RandRange(0, std::max(0, world.GetRows() - 1));
+            const GridCell* cell = world.GetCell(c, r);
+            if (!cell || cell->terrain == TerrainType::Blocked ||
+                cell->terrain == TerrainType::Void ||
+                world.FindFrontmostCardInCell(c, r) != nullptr) {
+                continue;
+            }
+            bool occupied = false;
+            for (const auto& existing : faceCookies_) {
+                if (existing.alive && existing.col == c && existing.row == r) {
+                    occupied = true;
+                    break;
+                }
+            }
+            if (occupied) continue;
+
+            const WorldPos wp = world.GridToWorld(c, r);
+            FaceCookieTotem fc{};
+            fc.col = c;
+            fc.row = r;
+            fc.x = wp.x;
+            fc.y = wp.y + 15.0f;
+            fc.hp = 5000.0f;
+            fc.maxHp = 5000.0f;
+            fc.isNight = isNightMode;
+            fc.alive = true;
+            if (GridCell* mcell = world.GetCellMutable(c, r)) {
+                if (mcell->terrain != TerrainType::Blocked) {
+                    fc.savedTerrain = mcell->terrain;
+                    mcell->terrain = TerrainType::Blocked;
+                    fc.terrainClaimed = true;
+                    fc.claimedCol = c;
+                    fc.claimedRow = r;
+                }
+            }
+            g_faceCookieSiphonedFlame[(c << 8) | r] = 0;
+            faceCookies_.push_back(fc);
+            return true;
+        }
+        return false;
+    };
+
     // 1. Face Cookie totem spawning & flame-siphon mechanic (nut_platform_*)
     if (faceCookieIntervalTicks_ > 0 && hazardTick_ > static_cast<uint64_t>(faceCookieStartTicks_)) {
         const uint64_t elapsed = hazardTick_ - static_cast<uint64_t>(faceCookieStartTicks_);
         if ((elapsed % static_cast<uint64_t>(faceCookieIntervalTicks_)) == 5u) {
-            const int minC = std::min(3, std::max(0, world.GetCols() - 1));
-            const int maxC = std::max(minC, world.GetCols() - 2);
             for (int n = 0; n < faceCookieAmount_; ++n) {
-                for (int tries = 0; tries < 30; ++tries) {
-                    const int c = RandRange(minC, maxC);
-                    const int r = RandRange(0, std::max(0, world.GetRows() - 1));
-                    const GridCell* cell = world.GetCell(c, r);
-                    if (!cell || cell->terrain == TerrainType::Blocked ||
-                        cell->terrain == TerrainType::Void ||
-                        world.FindFrontmostCardInCell(c, r) != nullptr) {
-                        continue;
-                    }
-                    bool occupied = false;
-                    for (const auto& fc : faceCookies_) {
-                        if (fc.alive && fc.col == c && fc.row == r) {
-                            occupied = true;
-                            break;
-                        }
-                    }
-                    if (occupied) continue;
-
-                    const WorldPos wp = world.GridToWorld(c, r);
-                    FaceCookieTotem fc{};
-                    fc.col = c;
-                    fc.row = r;
-                    fc.x = wp.x;
-                    fc.y = wp.y + 15.0f;
-                    fc.isNight = faceCookieNight_;
-                    fc.alive = true;
-                    if (GridCell* mcell = world.GetCellMutable(c, r)) {
-                        if (mcell->terrain != TerrainType::Blocked) {
-                            fc.savedTerrain = mcell->terrain;
-                            mcell->terrain = TerrainType::Blocked;
-                            fc.terrainClaimed = true;
-                            fc.claimedCol = c;
-                            fc.claimedRow = r;
-                        }
-                    }
-                    faceCookies_.push_back(fc);
-                    break;
-                }
+                spawnFaceCookieInAllowedCols(faceCookieNight_);
             }
         }
     }
 
+    int pendingBreedCount = 0;
     for (auto& fc : faceCookies_) {
         if (!fc.alive) continue;
         ++fc.timer;
@@ -2410,18 +2736,25 @@ void MapHazardSystem::StepExploreCamp(BattleWorld& world) {
             fc.state = 2;
             fc.timer = 0;
         } else if (fc.state == 2) {
-            // Siphon nearby uncollected flames during active chant
+            // Siphon nearby uncollected flames during active chant; breed at 500 collected flame!
             if ((fc.timer % 30) == 0) {
                 const int siphoned = world.CollectFlamesNear(fc.x, fc.y, 220.0f);
                 if (siphoned > 0) {
                     world.AddFlame(-siphoned);
+                    const int key = (fc.col << 8) | fc.row;
+                    int& pool = g_faceCookieSiphonedFlame[key];
+                    pool += siphoned;
+                    while (pool >= 500) {
+                        pool -= 500;
+                        ++pendingBreedCount;
+                    }
                 }
             }
             if (fc.timer >= 300) {
                 fc.state = 1;
                 fc.timer = 0;
             }
-        } else if (fc.state == 3 && fc.timer >= 60) {
+        } else if (fc.state == 3 && fc.timer >= 75) {
             if (fc.terrainClaimed) {
                 if (GridCell* cell = world.GetCellMutable(fc.claimedCol, fc.claimedRow)) {
                     if (cell->terrain == TerrainType::Blocked) {
@@ -2430,8 +2763,12 @@ void MapHazardSystem::StepExploreCamp(BattleWorld& world) {
                 }
                 fc.terrainClaimed = false;
             }
+            g_faceCookieSiphonedFlame.erase((fc.col << 8) | fc.row);
             fc.alive = false;
         }
+    }
+    for (int b = 0; b < pendingBreedCount; ++b) {
+        spawnFaceCookieInAllowedCols(faceCookieNight_);
     }
     faceCookies_.erase(std::remove_if(faceCookies_.begin(), faceCookies_.end(),
                                       [](const FaceCookieTotem& f) { return !f.alive; }),
@@ -2512,16 +2849,16 @@ void MapHazardSystem::StepDesert(BattleWorld& world) {
         if (th.state != TornadoState::Vanish && isTornadoInterceptedByParsnip(curCol, curRow)) {
             th.state = TornadoState::Vanish;
             th.neutralized = true;
-            BattleEventBus::Instance().EmitVfx("spr_place_effect", th.x, th.y - 36.0f, 1.8f, 18);
+            BattleEventBus::Instance().EmitVfx("spr_place_effect", th.x, th.y - 36.0f, 1.8f, 20);
         }
 
         if (th.state == TornadoState::Appear) {
-            th.alpha = std::min(1.0f, th.alpha + 0.05f);
+            th.alpha = std::min(1.0f, th.alpha + 0.04f);
             if (th.alpha >= 1.0f) {
                 th.state = TornadoState::Move;
             }
         } else if (th.state == TornadoState::Vanish) {
-            th.alpha -= th.neutralized ? 0.12f : 0.05f;
+            th.alpha -= th.neutralized ? 0.10f : 0.04f;
             if (th.alpha <= 0.0f) {
                 th.alpha = 0.0f;
                 th.alive = false;
@@ -2536,7 +2873,7 @@ void MapHazardSystem::StepDesert(BattleWorld& world) {
             if (isTornadoInterceptedByParsnip(mCol, mRow)) {
                 th.state = TornadoState::Vanish;
                 th.neutralized = true;
-                BattleEventBus::Instance().EmitVfx("spr_place_effect", th.x, th.y - 36.0f, 1.8f, 18);
+                BattleEventBus::Instance().EmitVfx("spr_place_effect", th.x, th.y - 36.0f, 1.8f, 20);
             } else if (mCol < 0 || mCol >= world.GetCols() || mRow < 0 || mRow >= world.GetRows()) {
                 th.state = TornadoState::Vanish;
             } else {
@@ -2551,7 +2888,9 @@ void MapHazardSystem::StepDesert(BattleWorld& world) {
                         const CardBase* c = up.get();
                         if (!c || !c->alive || c->hp <= 0.0f) continue;
                         if (c->gridCol != mCol || c->gridRow != tr) continue;
-                        if (c->invincible || c->cardId == "cotton_candy" ||
+                        if (c->invincible || c->cardId == "player" ||
+                            c->layer == CardLayer::Floating ||
+                            c->cardId == "cotton_candy" ||
                             c->cardId == "parsnip_salad" || c->cardId == "wooden_cork" ||
                             c->cardId == "ventilation_fan") {
                             continue;
@@ -2566,7 +2905,7 @@ void MapHazardSystem::StepDesert(BattleWorld& world) {
                 for (EntityId victimId : toUprootIds) {
                     th.contactFrames.erase(victimId);
                     if (CardBase* victim = world.FindCard(victimId)) {
-                        BattleEventBus::Instance().EmitVfx("spr_place_effect", victim->x, victim->y, 1.7f, 16);
+                        BattleEventBus::Instance().EmitVfx("spr_place_effect", victim->x, victim->y, 1.7f, 20);
                         RemoveCardImmediately(world, victim);
                     }
                 }
@@ -2622,7 +2961,7 @@ void MapHazardSystem::StepDesert(BattleWorld& world) {
             ++sandstormTimer_;
             if (sandstormTimer_ >= sandstormAdvanceIntervalTicks_) {
                 sandstormTimer_ = 0;
-                if (sandstormLeftCol_ > 1) {
+                if (sandstormLeftCol_ > 0) {
                     --sandstormLeftCol_;
                     SpawnSandstormColumn(sandstormLeftCol_);
                 }
@@ -2801,17 +3140,19 @@ void MapHazardSystem::Render(IRenderBackend* renderer, SpriteAtlasManager* sprit
         renderer->Submit(cmd);
     };
 
-    // 1. Floating Island moving platforms (below cards, above sky background)
+    // 1. Floating Island moving platforms (below cards, above sky background, sub-tick interpolated)
     for (const auto& p : platforms_) {
-        const float px = p.x + p.drawOffsetX;
-        const float py = p.y + p.drawOffsetY;
+        const float interpX = p.initializedOnWorld ? (p.prevX + (p.x - p.prevX) * safeAlpha) : p.x;
+        const float interpY = p.initializedOnWorld ? (p.prevY + (p.y - p.prevY) * safeAlpha) : p.y;
+        const float px = interpX + p.drawOffsetX;
+        const float py = interpY + p.drawOffsetY;
         const bool drew = (sprites != nullptr && !p.spriteName.empty() &&
                            sprites->DrawSprite(p.spriteName, 0, px, py, 1.0f, 1.0f, 0.0f,
-                                               ColorRGBA::White(), 242.0f));
+                                               fadeColor(ColorRGBA::White()), 242.0f));
         if (!drew) {
             const float pw = static_cast<float>(p.widthCols) * kGridCellSizeX;
             const float ph = static_cast<float>(p.lengthRows) * kGridCellSizeY;
-            submitQuad(p.x + pw * 0.5f, p.y + ph * 0.5f, pw - 4.0f, ph - 4.0f,
+            submitQuad(interpX + pw * 0.5f, interpY + ph * 0.5f, pw - 4.0f, ph - 4.0f,
                        ColorRGBA{0.58f, 0.44f, 0.28f, 0.90f}, 242.0f, 10.0f);
         }
     }
@@ -2827,6 +3168,19 @@ void MapHazardSystem::Render(IRenderBackend* renderer, SpriteAtlasManager* sprit
         if (sprites == nullptr ||
             !sprites->DrawSprite(spr, dc.variant % 2, dc.x, dc.y, 1.8f, 1.8f, 0.0f, tint, depth)) {
             submitQuad(dc.x, dc.y, 110.0f, 78.0f, tint, depth, 24.0f);
+        }
+    }
+
+    // 2b. Snail Mouse 30-second ground mucus pools (spr_snail_mouse_mucus, 1.8x, frames 0..5 then hold 5 + fade)
+    for (const auto& mv : g_activeMucusVisuals) {
+        if (mv.alpha <= 0.01f) continue;
+        const float mucusDepth = 200.0f - static_cast<float>(mv.row) * 20.0f + 26.0f;
+        const ColorRGBA mucusTint = fadeColor(ColorRGBA{1.0f, 1.0f, 1.0f, mv.alpha});
+        if (sprites == nullptr ||
+            !sprites->DrawSprite("spr_snail_mouse_mucus", std::clamp(mv.frame, 0, 5),
+                                 mv.x, mv.y, 1.8f, 1.8f, 0.0f, mucusTint, mucusDepth)) {
+            submitQuad(mv.x, mv.y, kGridCellSizeX * 0.86f, kGridCellSizeY * 0.56f,
+                       ColorRGBA{0.76f, 0.90f, 0.42f, 0.52f * mv.alpha}, mucusDepth, 16.0f);
         }
     }
 
@@ -2887,12 +3241,17 @@ void MapHazardSystem::Render(IRenderBackend* renderer, SpriteAtlasManager* sprit
 
             case GridTileKind::MouseHole: {
                 const int frame = (t.timer < 45) ? std::min(8, t.timer / 5) : 8;
+                const float emergeProgress = (t.timer < 45)
+                                                 ? std::clamp(static_cast<float>(t.timer) / 45.0f, 0.35f, 1.0f)
+                                                 : 1.0f;
+                const float mhScale = 1.8f * (0.85f + 0.15f * emergeProgress);
+                const ColorRGBA mhTint = fadeColor(ColorRGBA{1.0f, 1.0f, 1.0f, emergeProgress});
                 const float mhDepth = rowBaseDepth + 25.0f;
                 if (sprites == nullptr ||
                     !sprites->DrawSprite("spr_mouse_hole", frame, t.x, t.y + 18.0f,
-                                         1.8f, 1.8f, 0.0f, ColorRGBA::White(), mhDepth)) {
+                                         mhScale, mhScale, 0.0f, mhTint, mhDepth)) {
                     submitQuad(t.x, t.y + 12.0f, 64.0f, 48.0f,
-                               ColorRGBA{0.18f, 0.12f, 0.08f, 0.88f}, mhDepth, 20.0f);
+                               ColorRGBA{0.18f, 0.12f, 0.08f, 0.88f * emergeProgress}, mhDepth, 20.0f);
                 }
                 break;
             }
@@ -2915,14 +3274,24 @@ void MapHazardSystem::Render(IRenderBackend* renderer, SpriteAtlasManager* sprit
     for (const auto& fc : faceCookies_) {
         if (!fc.alive) continue;
         const std::string spr = fc.isNight ? "spr_face_cookie_night" : "spr_face_cookie_daytime";
-        int frame = 10 + static_cast<int>((tick / 5u) % 10u);
-        if (fc.state == 0) frame = std::min(9, fc.timer / 5);
-        else if (fc.state == 2) frame = 20 + static_cast<int>((tick / 5u) % 11u);
-        else if (fc.state == 3) frame = 52 + std::min(14, fc.timer / 4);
+        const bool hurt = (fc.maxHp > 0.0f && fc.hp <= fc.maxHp * 0.5f);
+        int frame = (hurt ? 31 : 10) + ((fc.timer / 5) % 10);
+        float fcAlpha = 1.0f;
+        if (fc.state == 0) {
+            frame = std::min(9, fc.timer / 5);
+        } else if (fc.state == 2) {
+            frame = (hurt ? 41 : 20) + ((fc.timer / 5) % 11);
+        } else if (fc.state == 3) {
+            frame = 52 + std::min(14, fc.timer / 5);
+            if (fc.timer > 55) {
+                fcAlpha = std::clamp(1.0f - static_cast<float>(fc.timer - 55) / 20.0f, 0.0f, 1.0f);
+            }
+        }
         const float depth = 196.0f - static_cast<float>(fc.row) * 20.0f;
+        const ColorRGBA fcTint = fadeColor(ColorRGBA{1.0f, 1.0f, 1.0f, fcAlpha});
         if (sprites == nullptr ||
-            !sprites->DrawSprite(spr, frame, fc.x, fc.y, 1.25f, 1.25f, 0.0f, ColorRGBA::White(), depth)) {
-            submitQuad(fc.x, fc.y, 84.0f, 88.0f, ColorRGBA{0.82f, 0.62f, 0.34f, 0.90f}, depth, 18.0f);
+            !sprites->DrawSprite(spr, frame, fc.x, fc.y, 1.25f, 1.25f, 0.0f, fcTint, depth)) {
+            submitQuad(fc.x, fc.y, 84.0f, 88.0f, ColorRGBA{0.82f, 0.62f, 0.34f, 0.90f * fcAlpha}, depth, 18.0f);
         }
     }
 
@@ -2933,16 +3302,16 @@ void MapHazardSystem::Render(IRenderBackend* renderer, SpriteAtlasManager* sprit
             const int f = std::min(5, th.timer / 5);
             if (sprites == nullptr ||
                 !sprites->DrawSprite("spr_pink_paul_tentacle_drop", f, th.x, th.y, 1.6f, 1.6f, 0.0f,
-                                     ColorRGBA::White(), depth)) {
+                                     fadeColor(ColorRGBA::White()), depth)) {
                 submitQuad(th.x, th.y, 56.0f, 70.0f, ColorRGBA{0.88f, 0.42f, 0.68f, 0.55f}, depth, 14.0f);
             }
         } else {
-            int f = 5 + static_cast<int>((tick / 5u) % 12u);
+            int f = 5 + ((th.timer / 5) % 12);
             if (th.state == 0) f = std::min(4, th.timer / 5);
             else if (th.state == 2) f = 24 + std::min(11, th.timer / 5);
             if (sprites == nullptr ||
                 !sprites->DrawSprite("spr_pink_paul_tentacle", f, th.x, th.y, 1.6f, 1.6f, 0.0f,
-                                     ColorRGBA::White(), depth)) {
+                                     fadeColor(ColorRGBA::White()), depth)) {
                 submitQuad(th.x, th.y, 56.0f, 84.0f, ColorRGBA{0.92f, 0.45f, 0.72f, 0.85f}, depth, 14.0f);
             }
         }
@@ -3022,53 +3391,65 @@ void MapHazardSystem::Render(IRenderBackend* renderer, SpriteAtlasManager* sprit
                    ColorRGBA{0.82f, 0.96f, 1.0f, alpha}, -26.0f, 22.0f);
     }
 
-    // 8. Desert Tornadoes
+    // 8. Desert Tornadoes (sub-tick interpolated position + smooth fade)
     for (const auto& th : tornadoes_) {
         if (!th.alive || th.alpha <= 0.01f) continue;
-        const ColorRGBA tint = th.neutralized
-                                   ? ColorRGBA{0.78f, 0.98f, 0.78f, th.alpha}
-                                   : ColorRGBA{1.0f, 1.0f, 1.0f, th.alpha};
+        const float subX = (th.state == TornadoState::Move) ? (th.x + th.xSpeedPx * (safeAlpha - 1.0f)) : th.x;
+        const float subY = (th.state == TornadoState::Move) ? (th.y + th.ySpeedPx * (safeAlpha - 1.0f)) : th.y;
+        const ColorRGBA tint = fadeColor(th.neutralized
+                                             ? ColorRGBA{0.78f, 0.98f, 0.78f, th.alpha}
+                                             : ColorRGBA{1.0f, 1.0f, 1.0f, th.alpha});
         if (sprites == nullptr ||
-            !sprites->DrawSprite("spr_desert_tornado", th.animFrame % 12, th.x, th.y,
+            !sprites->DrawSprite("spr_desert_tornado", th.animFrame % 12, subX, subY,
                                  1.8f, 1.8f, 0.0f, tint, -34.0f)) {
-            submitQuad(th.x, th.y - 70.0f, 96.0f, 156.0f,
+            submitQuad(subX, subY - 70.0f, 96.0f, 156.0f,
                        ColorRGBA{0.84f, 0.70f, 0.46f, th.alpha * 0.85f}, -34.0f, 34.0f);
         }
     }
 
-    // 9. Desert Sandstorm veil
+    // 9. Desert Sandstorm veil (smooth appear/vanish alpha envelope)
     if (!sandstormCells_.empty()) {
         for (const auto& sc : sandstormCells_) {
             if (!sc.alive) continue;
+            float cellAlpha = 0.90f;
+            if (sc.state == 0) {
+                cellAlpha = 0.30f + 0.60f * std::clamp(static_cast<float>(sc.animFrame + 1) / 7.0f, 0.0f, 1.0f);
+            } else if (sc.state == 2) {
+                cellAlpha = 0.90f * std::clamp(1.0f - static_cast<float>(sc.animFrame - 22) / 8.0f, 0.0f, 1.0f);
+            }
+            const ColorRGBA sandTint = fadeColor(ColorRGBA{1.0f, 0.96f, 0.86f, cellAlpha});
             if (sprites == nullptr ||
                 !sprites->DrawSprite("spr_desert_sandstorm", sc.animFrame % 30, sc.x, sc.y,
-                                     1.8f, 1.8f, 0.0f, ColorRGBA{1.0f, 0.96f, 0.86f, 0.88f}, -36.0f)) {
-                const float fade = (sc.state == 2) ? 0.38f : 0.72f;
+                                     1.8f, 1.8f, 0.0f, sandTint, -36.0f)) {
                 submitQuad(sc.x, sc.y, kGridCellSizeX + 12.0f, kGridCellSizeY + 12.0f,
-                           ColorRGBA{0.83f, 0.67f, 0.40f, fade}, -36.0f, 18.0f);
+                           ColorRGBA{0.83f, 0.67f, 0.40f, cellAlpha * 0.80f}, -36.0f, 18.0f);
             }
         }
     }
 
-    // 10. Fog overlay patches with smooth oil_lamp reveal cutouts!
+    // 10. Fog overlay patches with smooth oil_lamp reveal cutouts & blow-away easing!
     if (!fogPatches_.empty()) {
         for (const auto& fp : fogPatches_) {
             if (fp.x > kLogicalWidth + 160.0f) continue;
-            if (fp.alpha <= 0.02f) {
+            const float blowFade = std::clamp(
+                1.0f - std::max(0.0f, fp.x - fp.homeX) / static_cast<float>(kLogicalWidth),
+                0.0f, 1.0f);
+            const float effAlpha = fp.alpha * blowFade;
+            if (effAlpha <= 0.02f) {
                 // Warm golden lantern glow over revealed cutout cells
-                if (fp.lightLevel == 2 && fp.col < mapCols_) {
+                if (fp.lightLevel == 2 && fp.col < mapCols_ && blowFade > 0.5f) {
                     submitQuad(fp.homeX - 10.0f, fp.y + 12.0f, kGridCellSizeX, kGridCellSizeY,
                                ColorRGBA{1.0f, 0.88f, 0.48f, 0.07f}, -37.0f, 24.0f);
                 }
                 continue;
             }
             const float wobble = std::sin(static_cast<float>(tick + fp.row * 29 + fp.col * 17) * 0.03f) * 4.0f;
-            const ColorRGBA fogTint{0.76f, 0.78f, 0.82f, fp.alpha};
+            const ColorRGBA fogTint{0.76f, 0.78f, 0.82f, effAlpha};
             if (sprites == nullptr ||
                 !sprites->DrawSprite("spr_fog", 1, fp.x + wobble, fp.y, 1.85f, 1.85f, 0.0f,
                                      fadeColor(fogTint), -38.0f)) {
                 submitQuad(fp.x + wobble, fp.y + 10.0f, kGridCellSizeX + 26.0f, kGridCellSizeY + 26.0f,
-                           ColorRGBA{0.62f, 0.65f, 0.70f, fp.alpha * 0.86f}, -38.0f, 28.0f);
+                           ColorRGBA{0.62f, 0.65f, 0.70f, effAlpha * 0.86f}, -38.0f, 28.0f);
             }
         }
     }
@@ -3078,23 +3459,31 @@ void MapHazardSystem::Render(IRenderBackend* renderer, SpriteAtlasManager* sprit
         if (!s.alive) continue;
         const int frame = std::clamp(s.timer / kSnowstormAnimDelay, 0,
                                      kSnowstormSpriteFrames - 1);
+        const int totalTicks = kSnowstormSpriteFrames * kSnowstormAnimDelay;
+        float stormAlpha = 1.0f;
+        if (s.timer < 20) {
+            stormAlpha = std::clamp(static_cast<float>(s.timer) / 20.0f, 0.15f, 1.0f);
+        } else if (s.timer > totalTicks - 20) {
+            stormAlpha = std::clamp(static_cast<float>(totalTicks - s.timer) / 20.0f, 0.0f, 1.0f);
+        }
+        const float warnPulse = 0.72f + 0.28f * std::sin(static_cast<float>(s.timer) * 0.20f);
         const float warnX = s.x + 2.0f;
         const float warnY = s.y - 33.0f;
         const bool drewWarn = sprites != nullptr &&
             sprites->DrawSprite("spr_snowstorm_warn", 0, warnX, warnY, 1.8f, 1.8f, 0.0f,
-                                fadeColor(ColorRGBA::White()), -1.0f);
+                                fadeColor(ColorRGBA{1.0f, 1.0f, 1.0f, stormAlpha * warnPulse}), -1.0f);
         if (!drewWarn) {
             submitQuad(s.x, s.y, kGridCellSizeX * 5.0f, kGridCellSizeY * 5.0f,
-                       ColorRGBA{0.78f, 0.90f, 1.0f, 0.22f}, -1.0f, 24.0f);
+                       ColorRGBA{0.78f, 0.90f, 1.0f, 0.22f * stormAlpha * warnPulse}, -1.0f, 24.0f);
         }
         const float topX = s.x - 120.0f;
         const float topY = s.y - 120.0f;
         const bool drewTop = sprites != nullptr &&
             sprites->DrawSprite("spr_snowstorm", frame, topX, topY, 1.8f, 1.8f, 0.0f,
-                                fadeColor(ColorRGBA::White()), -800.0f);
+                                fadeColor(ColorRGBA{1.0f, 1.0f, 1.0f, stormAlpha}), -800.0f);
         if (!drewTop) {
             submitQuad(s.x, s.y, kGridCellSizeX * 5.0f, kGridCellSizeY * 5.0f,
-                       ColorRGBA{0.88f, 0.95f, 1.0f, 0.40f}, -800.0f, 30.0f);
+                       ColorRGBA{0.88f, 0.95f, 1.0f, 0.40f * stormAlpha}, -800.0f, 30.0f);
         }
     }
 }

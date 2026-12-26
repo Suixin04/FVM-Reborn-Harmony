@@ -350,7 +350,16 @@ bool DataCatalog::LoadLevel(
     }
 
     out = LevelConfig{};
-    out.version = root.GetString("version", "1.1.0");
+    const JsonValue* verVal = root.Get("version");
+    const bool isRealVersion = (verVal != nullptr && verVal->IsNumber());
+    const double versionNum = isRealVersion ? verVal->AsDouble(1.5) : 0.0;
+    if (isRealVersion) {
+        char vbuf[32];
+        std::snprintf(vbuf, sizeof(vbuf), "%.3g", versionNum);
+        out.version = vbuf;
+    } else {
+        out.version = root.GetString("version", "1.1.0");
+    }
     out.levelName = root.GetString("level_name", levelFile);
     const std::string tf = root.GetString("level_time_feature", "daytime");
     if (tf == "night") out.timeFeature = LevelTimeFeature::Night;
@@ -366,14 +375,17 @@ bool DataCatalog::LoadLevel(
     out.firstWaveDelaySec = std::max(1.0f, root.GetFloat("first_wave_delay", 20.0f));
     out.totalWaves = std::max(1, root.GetInt("total_waves", 5));
     out.eliteWave = root.GetInt("elite_wave", 2);
-    out.bossWave = root.GetInt("boss_wave", out.totalWaves);
+    const int explicitBossWave = root.GetInt("boss_wave", 0);
+    out.bossWave = explicitBossWave;
 
-    const float hpModify = root.GetFloat("hp_modify", 1.0f) > 0.01f ? root.GetFloat("hp_modify", 1.0f) : 1.0f;
-    // Wave timing fields are already authored in 60Hz frames (only time_limit and
-    // first_wave_delay are seconds). Never multiply min/max_wave_time by 60.
-    const float minWaveRaw = root.GetFloat("min_wave_time", 240.0f);
+    // Matches obj_battle/Create_0.gml:204-219: legacy string-versioned levels ("1.1.0")
+    // always use default wave_max_time = 25*60 (1500), wave_min_time = 4*60 (240), hp_modify = 1.0.
+    // Real-number versioned levels (1.2..1.5) read authored 60Hz frame values (falling back to 240/1500 if <=0).
+    const float rawHpModify = isRealVersion ? root.GetFloat("hp_modify", 1.0f) : 1.0f;
+    const float hpModify = rawHpModify > 0.01f ? rawHpModify : 1.0f;
+    const float minWaveRaw = isRealVersion ? root.GetFloat("min_wave_time", 240.0f) : 240.0f;
     out.minWaveFrames = minWaveRaw > 0.0f ? static_cast<int>(std::lround(minWaveRaw)) : 240;
-    const float maxWaveRaw = root.GetFloat("max_wave_time", 1500.0f);
+    const float maxWaveRaw = isRealVersion ? root.GetFloat("max_wave_time", 1500.0f) : 1500.0f;
     out.maxWaveFrames = maxWaveRaw > 0.0f ? static_cast<int>(std::lround(maxWaveRaw)) : 1500;
     const float hpRatioRaw = root.GetFloat("hp_ratio", 0.2f);
     out.hpRatio = hpRatioRaw > 0.0f ? hpRatioRaw : 0.2f;
@@ -419,18 +431,22 @@ bool DataCatalog::LoadLevel(
             wc.isElite = (waveSeq == out.eliteWave);
             wc.bossId = wVal.GetString("boss");
             wc.boss2Id = wVal.GetString("boss2");
-            wc.isBoss = wVal.GetBool("boss_wave", false) || (waveSeq == out.bossWave && !wc.bossId.empty());
-            const float b1 = wVal.GetFloat("boss_1_hp_modify", 1.0f);
+            wc.isBoss = wVal.GetBool("boss_wave", false) ||
+                        (explicitBossWave > 0 && waveSeq == explicitBossWave && !wc.bossId.empty());
+            const float b1 = isRealVersion ? wVal.GetFloat("boss_1_hp_modify", 1.0f) : 1.0f;
             wc.boss1HpModify = b1 > 0.01f ? b1 : 1.0f;
-            const float b2 = wVal.GetFloat("boss_2_hp_modify", 1.0f);
+            const float b2 = isRealVersion ? wVal.GetFloat("boss_2_hp_modify", 1.0f) : 1.0f;
             wc.boss2HpModify = b2 > 0.01f ? b2 : 1.0f;
 
             if (const JsonValue* swArr = wVal.Get("subwaves"); swArr && swArr->IsArray()) {
                 for (size_t swi = 0; swi < swArr->arrVal.size(); ++swi) {
                     const JsonValue& swVal = swArr->arrVal[swi];
                     SubWaveConfig swc{};
-                    const float localMin = swVal.GetFloat("local_min_wave_time", -1.0f);
-                    const float localMax = swVal.GetFloat("local_max_wave_time", -1.0f);
+                    // Upstream obj_battle/Create_0.gml:231-237: per-subwave local_max_wave_time /
+                    // local_min_wave_time applies only when is_real(version) && version >= 1.3 && > 0.
+                    const bool allowLocalTiming = isRealVersion && (versionNum >= 1.3 - 1e-6);
+                    const float localMin = allowLocalTiming ? swVal.GetFloat("local_min_wave_time", -1.0f) : -1.0f;
+                    const float localMax = allowLocalTiming ? swVal.GetFloat("local_max_wave_time", -1.0f) : -1.0f;
                     swc.minWaveFrames = (localMin > 0.0f)
                                             ? static_cast<int>(std::lround(localMin))
                                             : out.minWaveFrames;
@@ -455,9 +471,14 @@ bool DataCatalog::LoadLevel(
                         for (const auto& eVal : eArr->arrVal) {
                             EnemySpawnEntry se{};
                             se.enemyId = eVal.GetString("type");
-                            se.row = eVal.GetInt("row", -1);
-                            se.hpMultiplier = hpModify;
+                            // Upstream level_data enemy_list rows are 1-based (1..map_rows),
+                            // while -1 (or <=0) denotes a random lane (obj_battle/Create_0.gml:352).
+                            const int rawRow = eVal.GetInt("row", -1);
+                            se.row = (rawRow > 0) ? (rawRow - 1) : -1;
                             se.isBoss = (bossIndex_.count(se.enemyId) > 0);
+                            // v3.2.0: level hp_modify scales non-boss wave enemies only
+                            // (including wave total HP accounting in BattleWorld::StepWaveSpawner).
+                            se.hpMultiplier = se.isBoss ? 1.0f : hpModify;
                             if (!se.enemyId.empty()) {
                                 swc.spawns.push_back(std::move(se));
                             }
@@ -485,6 +506,14 @@ bool DataCatalog::LoadLevel(
             ++waveSeq;
         }
         out.totalWaves = static_cast<int>(out.waves.size());
+        if (out.bossWave <= 0) {
+            for (size_t wi = 0; wi < out.waves.size(); ++wi) {
+                if (out.waves[wi].isBoss) {
+                    out.bossWave = static_cast<int>(wi + 1);
+                    break;
+                }
+            }
+        }
     }
     return true;
 }

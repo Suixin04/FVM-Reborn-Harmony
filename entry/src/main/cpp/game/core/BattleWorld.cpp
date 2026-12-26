@@ -2,6 +2,7 @@
 
 #include "game/core/BattleEventBus.h"
 #include "game/core/BehaviorRegistry.h"
+#include "game/systems/SpriteAnimSystem.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,15 +16,93 @@ namespace fvm {
 
 // Defined in EntityBase.cpp so builds without SnowCards.cpp link cleanly.
 void ClearAllSeaSaltShields();
+void SyncEnemyUnfreezeAfterStep(EnemyBase& e, bool wasFrozenBefore);
+// Defined in SpriteAnimSystem.cpp for authentic single-frame rotating RowGuard knockback.
+void SpawnRowGuardKnockbackVisual(const std::string& spriteName, int frame,
+                                  float x, float y, int gridRow, float vx, float vy);
 
 namespace {
 
+const std::vector<std::unique_ptr<MapObjectBase>>* g_activeStepMapObjects = nullptr;
+
 constexpr int kSkyFlameInterval = 12 * 60; // natural daytime flame every 12s
-constexpr float kSkyFlameFallSpeed = 2.0f;
+constexpr float kSkyFlameFallSpeed = 3.0f; // upstream obj_flame/Create_0.gml:51 velocity_y = 3
+constexpr int kFlameFadeDuration = 30;     // upstream obj_flame/Create_0.gml:8 fade_duration = 30
 constexpr float kDefeatBoundary = kGridOffsetX - 150.0f; // 545.0f
 constexpr float kRowGuardTriggerRange = 120.0f;
+constexpr float kObstacleHitRadius = 46.0f;
 
-// Exact obj_cat/Create_0.gml ignore_list (57 entries).
+struct BattleSessionRules {
+    bool eliteUnlocked = true;
+    int difficulty = 1;
+    bool isTowerCake = false;
+    bool wasConfigured = false;
+    bool hasExplicitHpRatio = false;
+    bool bossWaveLooping = false;
+    bool finalBossDefeated = false;
+    int levelTotalWaves = 1;
+    int levelEliteWave = 0;
+    int levelWaveCount = 0;
+    // Authentic upstream obj_battle + obj_level_progress_bar wave/subwave timeline state:
+    bool firstSubwaveSpawned = false;
+    bool uiInEliteStage = false;
+    int uiCompletedWaves = 0;
+    int uiSubwaveInWave = 0;
+    int uiCurrentWaveSubwaves = 1;
+    WaveBannerEvent pendingBanner{};
+    std::string prevPlacedCardId;
+    int prevPlacedShape = 0;
+    int prevPlacedStar = 0;
+    int prevPlacedSkill = 0;
+    int prevPlacedCooldown = 0;
+    std::unordered_map<int, std::string> consumedMimicUpgradeBase;
+};
+
+struct MimicResolvedInfo {
+    std::string cardId;
+    int shape = 0;
+    int star = 0;
+    int skill = 0;
+    int maxCooldown = 0;
+};
+
+int g_shovelExactLayerOverride = -1;
+bool g_inPlaceCardFromSlot = false;
+bool g_inDirectMagicChickenSpawn = false;
+
+struct FlamePhysicsRuntime {
+    bool isSkyFlame = false;
+    bool isLanded = false;
+    float vx = 0.0f;
+    float vy = 0.0f;
+    float gravity = 0.0f;
+    int fadeTimer = kFlameFadeDuration;
+};
+
+std::unordered_map<const BattleWorld*, BattleSessionRules> g_sessionRules;
+std::unordered_map<EntityId, FlamePhysicsRuntime> g_flamePhysics;
+
+// Upstream BOSS sub-entities that explicitly set `inst.hp_modified = true` upon creation
+// so they do not receive difficulty 0.8x / 1.2x scaling.
+const char* const kDifficultyHpExemptList[] = {
+    "electric_jellyfish_bullet", "jellyfish_bullet",
+    "hot_vajra_spike", "vajra_spike", "pharaoh_bandage",
+    "messenger_mace", "messenger_poop",
+    "pete_spike", "pete_claw",
+    "mouse_train_1", "mouse_train_2", "mouse_train_3", "mouse_train_3_explode",
+    "iron_man", "irritable_jack_rock"
+};
+
+// Upstream `target_type == "obstacle"` stationary entities excluded from wave-clear HP checks.
+const char* const kObstacleTargetEnemyList[] = {
+    "obstacle", "barrier", "cactus_mouse_bullet", "angelababy_diamond",
+    "ice_giant_mouse_ice_spike", "ice_giant_mouse_ice_barrier",
+    "snow_giant_mouse_grave", "pharaoh_coffin", "mario_pipeline",
+    "beverage_skill_1_bullet"
+};
+
+// Exact obj_cat/Create_0.gml v3.2.0 ignore_list (all 61 upstream entries)
+// plus C++ sub-entity / phase-2 BOSS enemyId aliases that map to those upstream mouse_ids.
 const char* const kRowGuardIgnoreList[] = {
     "mario_mouse", "mario_pipeline", "arno", "pharaoh_coffin", "temple_pharaoh", "ice_residue", "rumble", "abyss_pharaoh",
     "pink_paul", "paul_tentacle", "blonde_mary", "pete", "pete_claw", "pete_spike", "barrier", "hells_messenger", "messenger_mace", "messenger_poop",
@@ -33,10 +112,13 @@ const char* const kRowGuardIgnoreList[] = {
     "lobster_knight", "electric_jellyfish", "jellyfish_bullet", "war_god", "war_god_duck", "war_god_wood", "hercules",
     "thor", "travel_record", "beverage_machine", "face_cookie", "witch_shaman_mouse", "hermit_crab_mouse", "medusa",
     "tribal_chief_mouse", "awaken_medusa", "ufo_mouse", "anubis_mouse",
-    "olaf_mouse", "ice_giant_mouse", "elsa_mouse", "ice_giant_mouse_ice_spike"
+    "olaf_mouse", "ice_giant_mouse", "elsa_mouse", "ice_giant_mouse_ice_spike",
+    // C++ SpawnEnemy ID aliases whose upstream objects set mouse_id to one of the 61 above:
+    "machine_shark_2", "thor_body", "pink_paul_tentacle", "mermaid_mary_wave",
+    "electric_jellyfish_bullet", "vajra_spike", "beverage_skill_1_bullet"
 };
 
-// Exact obj_cat/Create_0.gml target_ignore (10 entries).
+// Exact obj_cat/Create_0.gml v3.2.0 target_ignore (all 10 upstream entries).
 const char* const kRowGuardTargetIgnoreList[] = {
     "mole", "bat_mouse", "sawblade_mouse", "dentist_mouse", "baron_bats", "paratrooper_mouse_shield", "kamikaze_glider_mouse",
     "sardine_mouse", "desert_mole", "seal_mouse"
@@ -61,6 +143,75 @@ bool IsRowGuardTargetIgnored(const std::string& id) {
                              sizeof(kRowGuardTargetIgnoreList) / sizeof(kRowGuardTargetIgnoreList[0]));
 }
 
+bool IsDifficultyHpExemptSubEntity(const std::string& id) {
+    return EnemyInStringList(id, kDifficultyHpExemptList,
+                             sizeof(kDifficultyHpExemptList) / sizeof(kDifficultyHpExemptList[0]));
+}
+
+bool IsObstacleTargetEnemy(const std::string& id) {
+    return EnemyInStringList(id, kObstacleTargetEnemyList,
+                             sizeof(kObstacleTargetEnemyList) / sizeof(kObstacleTargetEnemyList[0]));
+}
+
+// Most C++ helmet enemies split total HP into (helmetHp + body hp), whereas
+// snow_football_fan_mouse and snow_balloon_mouse keep full total HP in `hp` and use
+// `helmetHp` purely as an unreduced drop threshold (`hp <= maxHp - helmetHp`).
+bool UsesSplitHelmetHpPool(const EnemyBase& e) {
+    return e.enemyId != "snow_football_fan_mouse" &&
+           e.enemyId != "snow_balloon_mouse";
+}
+
+size_t ComputeEffectiveWaveLimit(const LevelConfig& lv, bool eliteUnlocked) {
+    const size_t total = lv.waves.size();
+    if (!eliteUnlocked && lv.eliteWave > 0 && static_cast<size_t>(lv.eliteWave) < total) {
+        return static_cast<size_t>(lv.eliteWave);
+    }
+    return total;
+}
+
+int CellKey(int col, int row) {
+    return row * 64 + col;
+}
+
+MimicResolvedInfo ResolveMagicChickenMimic(const BattleWorld& world) {
+    MimicResolvedInfo info{};
+    auto it = g_sessionRules.find(&world);
+    if (it == g_sessionRules.end() || it->second.prevPlacedCardId.empty()) {
+        return info;
+    }
+    const BattleSessionRules& rules = it->second;
+    info.cardId = rules.prevPlacedCardId;
+    info.shape = rules.prevPlacedShape;
+    info.star = rules.prevPlacedStar;
+    info.skill = rules.prevPlacedSkill;
+    info.maxCooldown = rules.prevPlacedCooldown;
+
+    for (const auto& s : world.GetSlots()) {
+        if (s.cardId == info.cardId) {
+            info.shape = s.shape;
+            info.star = s.star;
+            info.skill = s.skill;
+            if (s.maxCooldown > 0) {
+                info.maxCooldown = s.maxCooldown;
+            }
+            break;
+        }
+    }
+    if (info.maxCooldown <= 0) {
+        if (const CardDef* def = world.FindCardDef(info.cardId)) {
+            const CardShapeStats& st = def->GetShape(info.shape);
+            const int starIdx = std::clamp(info.star, 0, kMaxCardStars - 1);
+            int cd = st.cooldown[starIdx];
+            if (def->skillField == "cooldown" && info.skill > 0) {
+                cd = std::max(30, static_cast<int>(
+                    std::lround(static_cast<float>(cd) * def->ComputeSkillRatio(info.skill))));
+            }
+            info.maxCooldown = cd;
+        }
+    }
+    return info;
+}
+
 bool BypassesRowGuardDefeat(const std::string& id) {
     return id == "hercules" || id == "thor" || id == "war_god";
 }
@@ -70,6 +221,19 @@ int ClampInt(int v, int lo, int hi) {
 }
 
 } // namespace
+
+bool HasLiveMapObjectAtCell(int col, int row) {
+    if (g_activeStepMapObjects == nullptr) {
+        return false;
+    }
+    for (const auto& up : *g_activeStepMapObjects) {
+        const MapObjectBase* m = up.get();
+        if (m != nullptr && m->alive && m->gridCol == col && m->gridRow == row) {
+            return true;
+        }
+    }
+    return false;
+}
 
 BattleWorld::BattleWorld() : rng_(20261215u) {}
 
@@ -124,8 +288,29 @@ void BattleWorld::InitializeLevel(const LevelConfig& level,
     bullets_.clear();
     mapObjects_.clear();
     flames_.clear();
+    g_flamePhysics.clear();
     ClearAllSeaSaltShields();
+    SpriteAnimSystem::ResetBattleState();
     nextEntityId_ = 1;
+
+    if (g_sessionRules.size() > 64) {
+        g_sessionRules.clear();
+    }
+    BattleSessionRules& rules = g_sessionRules[this];
+    rules = BattleSessionRules{};
+    rules.eliteUnlocked = true;
+    rules.difficulty = 1;
+    rules.isTowerCake = false;
+    rules.levelTotalWaves = !level.waves.empty()
+                                ? static_cast<int>(level.waves.size())
+                                : std::max(1, level.totalWaves);
+    rules.levelEliteWave = level.eliteWave;
+    rules.levelWaveCount = static_cast<int>(level.waves.size());
+    rules.uiInEliteStage = (level.eliteWave <= 0);
+    rules.uiCurrentWaveSubwaves =
+        (!level.waves.empty() && !level.waves[0].subwaves.empty())
+            ? static_cast<int>(level.waves[0].subwaves.size())
+            : 1;
 
     paused_ = false;
     flame_ = level.startingFlame;
@@ -238,6 +423,21 @@ bool BattleWorld::CanPlaceCard(const std::string& cardId, int col, int row, int 
         return nullptr;
     };
 
+    // [A3] Upstream obj_card_slot & obj_magic_chicken:
+    // magic_chicken resides on the Floating ("coffee") layer while transforming, and its slot
+    // placement legality delegates to global.prev_place_id (forbidden when prev_place_id == "",
+    // while direct SpawnCardDirect("magic_chicken", ...) remains allowed for standalone tests).
+    if (cardId == "magic_chicken") {
+        if (slot(CardLayer::Floating) != kInvalidEntityId) {
+            return false;
+        }
+        const MimicResolvedInfo mimic = ResolveMagicChickenMimic(*this);
+        if (mimic.cardId.empty()) {
+            return g_inDirectMagicChickenSpawn;
+        }
+        return CanPlaceCard(mimic.cardId, col, row, mimic.shape);
+    }
+
     // Floating (coffee) layer has no terrain restriction, even on Blocked cells.
     if (def->layer == CardLayer::Floating) {
         return slot(CardLayer::Floating) == kInvalidEntityId;
@@ -290,19 +490,34 @@ bool BattleWorld::CanPlaceCard(const std::string& cardId, int col, int row, int 
             }
         }
         if (target == nullptr) {
-            return false;
-        }
-        const int ownLayer = static_cast<int>(def->layer);
-        if (st.featureType == "upgrade") {
-            if (slot(def->layer) != kInvalidEntityId) {
-                if (targetLayer == ownLayer && slot(def->layer) == target->id) {
-                    upgradeReplace = true;
-                } else {
-                    return false;
+            bool satisfiedByConsumedMimicBase = false;
+            if (st.featureType == "upgrade" && !g_inPlaceCardFromSlot) {
+                auto rit = g_sessionRules.find(this);
+                if (rit != g_sessionRules.end()) {
+                    auto cit = rit->second.consumedMimicUpgradeBase.find(CellKey(col, row));
+                    if (cit != rit->second.consumedMimicUpgradeBase.end() &&
+                        cit->second == st.targetCard &&
+                        slot(def->layer) == kInvalidEntityId) {
+                        satisfiedByConsumedMimicBase = true;
+                    }
                 }
             }
-        } else if (slot(def->layer) != kInvalidEntityId) {
-            return false;
+            if (!satisfiedByConsumedMimicBase) {
+                return false;
+            }
+        } else {
+            const int ownLayer = static_cast<int>(def->layer);
+            if (st.featureType == "upgrade") {
+                if (slot(def->layer) != kInvalidEntityId) {
+                    if (targetLayer == ownLayer && slot(def->layer) == target->id) {
+                        upgradeReplace = true;
+                    } else {
+                        return false;
+                    }
+                }
+            } else if (slot(def->layer) != kInvalidEntityId) {
+                return false;
+            }
         }
     }
 
@@ -341,15 +556,31 @@ bool BattleWorld::CanPlaceCard(const std::string& cardId, int col, int row, int 
 EntityId BattleWorld::SpawnCardDirect(const std::string& cardId, int col, int row,
                                       int shape, int star, int skill) {
     const CardDef* def = FindCardDef(cardId);
-    if (def == nullptr || !CanPlaceCard(cardId, col, row, shape)) {
+    if (def == nullptr) {
+        return kInvalidEntityId;
+    }
+    const bool allowDirectChicken = (cardId == "magic_chicken" && !g_inPlaceCardFromSlot);
+    if (allowDirectChicken) {
+        g_inDirectMagicChickenSpawn = true;
+    }
+    const bool canPlace = CanPlaceCard(cardId, col, row, shape);
+    if (allowDirectChicken) {
+        g_inDirectMagicChickenSpawn = false;
+    }
+    if (!canPlace) {
         return kInvalidEntityId;
     }
     const CardShapeStats& st = def->GetShape(shape);
     GridCell* cell = GetCellMutable(col, row);
 
-    // Upgrade cards replace the matching target card on the same layer silently
-    // (no card-loss increment; other layers such as Base/Overlay remain intact).
+    // Upgrade cards replace the matching target card on the same layer.
+    // Per obj_card_parent/Destroy_0.gml:2-4, if the replaced base card had taken damage,
+    // destroying it increments card_loss (undamaged upgrades add 0 loss).
     if (st.featureType == "upgrade" && st.targetCard != "none") {
+        auto rit = g_sessionRules.find(this);
+        if (rit != g_sessionRules.end()) {
+            rit->second.consumedMimicUpgradeBase.erase(CellKey(col, row));
+        }
         for (int l = 0; l < 4; ++l) {
             const EntityId oldId = cell->cardLayers[l];
             if (oldId == kInvalidEntityId) {
@@ -358,6 +589,9 @@ EntityId BattleWorld::SpawnCardDirect(const std::string& cardId, int col, int ro
             CardBase* old = FindCard(oldId);
             if (old == nullptr || !old->alive || old->hp <= 0.0f || old->cardId != st.targetCard) {
                 continue;
+            }
+            if (old->hp < old->maxHp && !old->invincible) {
+                ++cardLossCount_;
             }
             old->alive = false;
             old->OnDestroy(*this);
@@ -379,7 +613,8 @@ EntityId BattleWorld::SpawnCardDirect(const std::string& cardId, int col, int ro
     card->star = star;
     card->gridCol = col;
     card->gridRow = row;
-    card->layer = def->layer;
+    // Upstream obj_magic_chicken/Create_0.gml:17: plant_type = "coffee" (CardLayer::Floating).
+    card->layer = (cardId == "magic_chicken") ? CardLayer::Floating : def->layer;
 
     const int s = ClampInt(star, 0, kMaxCardStars - 1);
     card->name = st.name.empty() ? def->id : st.name;
@@ -449,13 +684,85 @@ EntityId BattleWorld::PlaceCardFromSlot(size_t slotIndex, int col, int row) {
     if (flame_ < cost) {
         return kInvalidEntityId;
     }
+
+    BattleSessionRules& rules = g_sessionRules[this];
+
+    // [A3] magic_chicken slot placement rules (obj_card_slot/Create_0, Step_0, Step_2):
+    if (slot.cardId == "magic_chicken") {
+        const MimicResolvedInfo mimic = ResolveMagicChickenMimic(*this);
+        if (mimic.cardId.empty() || !CanPlaceCard("magic_chicken", col, row, slot.shape)) {
+            return kInvalidEntityId;
+        }
+        // If mimicking an upgrade card onto its base targetCard, consume the base card
+        // immediately on placement (obj_card_slot/Step_0.gml:217-228).
+        if (const CardDef* prevDef = FindCardDef(mimic.cardId)) {
+            const CardShapeStats& prevSt = prevDef->GetShape(mimic.shape);
+            if (prevSt.featureType == "upgrade" && prevSt.targetCard != "none") {
+                if (GridCell* cell = GetCellMutable(col, row)) {
+                    for (int l = 0; l < 4; ++l) {
+                        const EntityId oldId = cell->cardLayers[l];
+                        if (oldId == kInvalidEntityId) {
+                            continue;
+                        }
+                        CardBase* old = FindCard(oldId);
+                        if (old == nullptr || !old->alive || old->hp <= 0.0f ||
+                            old->cardId != prevSt.targetCard) {
+                            continue;
+                        }
+                        if (old->hp < old->maxHp && !old->invincible) {
+                            ++cardLossCount_;
+                        }
+                        cell->cardLayers[l] = kInvalidEntityId;
+                        old->alive = false;
+                        old->OnDestroy(*this);
+                        for (size_t i = 0; i < cards_.size(); ++i) {
+                            if (cards_[i]->id == oldId) {
+                                cards_.erase(cards_.begin() + static_cast<long>(i));
+                                break;
+                            }
+                        }
+                        rules.consumedMimicUpgradeBase[CellKey(col, row)] = prevSt.targetCard;
+                        break;
+                    }
+                }
+            }
+        }
+        const EntityId id = SpawnCardDirect(slot.cardId, col, row, slot.shape, slot.star, slot.skill);
+        if (id == kInvalidEntityId) {
+            return kInvalidEntityId;
+        }
+        flame_ -= cost;
+        const int chickenCd = std::max(810, mimic.maxCooldown); // minimum 13.5s (810 frames)
+        slot.maxCooldown = chickenCd;
+        slot.cooldownRemaining = chickenCd;
+        return id;
+    }
+
     // Placement is allowed even while paused (FVM-Reborn v3.1.0).
+    g_inPlaceCardFromSlot = true;
     const EntityId id = SpawnCardDirect(slot.cardId, col, row, slot.shape, slot.star, slot.skill);
+    g_inPlaceCardFromSlot = false;
     if (id == kInvalidEntityId) {
         return kInvalidEntityId;
     }
     flame_ -= cost;
-    slot.cooldownRemaining = (slot.maxCooldown > 0) ? slot.maxCooldown : st.cooldown[s];
+    const int usedCooldown = (slot.maxCooldown > 0) ? slot.maxCooldown : st.cooldown[s];
+    slot.cooldownRemaining = usedCooldown;
+
+    // Upstream cooldown_ignore_list = ["ice_cream", "magic_chicken"]:
+    // record global.prev_place_id for all other slot-placed cards.
+    if (slot.cardId != "ice_cream" && slot.cardId != "magic_chicken") {
+        rules.prevPlacedCardId = slot.cardId;
+        rules.prevPlacedShape = slot.shape;
+        rules.prevPlacedStar = slot.star;
+        rules.prevPlacedSkill = slot.skill;
+        rules.prevPlacedCooldown = usedCooldown;
+        for (auto& otherSlot : slots_) {
+            if (otherSlot.cardId == "magic_chicken" && otherSlot.cooldownRemaining <= 0) {
+                otherSlot.maxCooldown = std::max(810, usedCooldown);
+            }
+        }
+    }
     return id;
 }
 
@@ -467,6 +774,27 @@ int BattleWorld::GetEffectiveSlotCost(size_t slotIndex) const {
     const CardDef* def = FindCardDef(slot.cardId);
     if (def == nullptr) {
         return 0;
+    }
+    if (slot.cardId == "magic_chicken") {
+        const MimicResolvedInfo mimic = ResolveMagicChickenMimic(*this);
+        if (!mimic.cardId.empty()) {
+            if (const CardDef* prevDef = FindCardDef(mimic.cardId)) {
+                const CardShapeStats& prevSt = prevDef->GetShape(mimic.shape);
+                const int ps = ClampInt(mimic.star, 0, kMaxCardStars - 1);
+                int mimicCost = prevSt.cost[ps];
+                if (prevDef->plusShapeThreshold > 0) {
+                    int lowShapeCount = 0;
+                    for (const auto& c : cards_) {
+                        if (c->alive && c->hp > 0.0f && c->cardId == mimic.cardId &&
+                            c->shape < prevDef->plusShapeThreshold) {
+                            ++lowShapeCount;
+                        }
+                    }
+                    mimicCost += 50 * lowShapeCount;
+                }
+                return mimicCost;
+            }
+        }
     }
     const CardShapeStats& st = def->GetShape(slot.shape);
     const int s = ClampInt(slot.star, 0, kMaxCardStars - 1);
@@ -489,19 +817,30 @@ bool BattleWorld::ShovelCell(int col, int row) {
         return false;
     }
     GridCell* cell = GetCellMutable(col, row);
-    // Peel from the topmost layer down; remove the first shovelable card.
-    for (int layer = 3; layer >= 0; --layer) {
-        const EntityId id = cell->cardLayers[layer];
+    auto removeAtLayer = [&](int layerIdx, bool disallowPlayer) -> bool {
+        const EntityId id = cell->cardLayers[layerIdx];
         if (id == kInvalidEntityId) {
-            continue;
+            return false;
         }
         CardBase* card = FindCard(id);
-        if (card == nullptr || !card->canShovelRemove) {
-            continue;
+        if (card == nullptr) {
+            cell->cardLayers[layerIdx] = kInvalidEntityId;
+            return false;
         }
+        if (!card->alive || !card->canShovelRemove) {
+            return false;
+        }
+        if (disallowPlayer && card->cardId == "player") {
+            return false;
+        }
+        // [A4] Upstream obj_card_parent/Destroy_0.gml:2-4:
+        // shoveling or replace-removing a damaged non-invincible card counts as card_loss.
+        if (card->hp < card->maxHp && !card->invincible) {
+            ++cardLossCount_;
+        }
+        cell->cardLayers[layerIdx] = kInvalidEntityId;
         card->alive = false;
         card->OnDestroy(*this);
-        cell->cardLayers[layer] = kInvalidEntityId;
         for (size_t i = 0; i < cards_.size(); ++i) {
             if (cards_[i]->id == id) {
                 cards_.erase(cards_.begin() + static_cast<long>(i));
@@ -509,6 +848,24 @@ bool BattleWorld::ShovelCell(int col, int row) {
             }
         }
         return true;
+    };
+
+    if (g_shovelExactLayerOverride >= 0 && g_shovelExactLayerOverride < 4) {
+        return removeAtLayer(g_shovelExactLayerOverride, true);
+    }
+
+    // [A1] Upstream global.shovel_order = ["normal", "shield", "shield_outer", "lilypad", "coffee"]:
+    // Main(1) -> Overlay(2) -> Base(0) -> Floating(3).
+    static constexpr int kShovelLayerOrder[4] = {
+        static_cast<int>(CardLayer::Main),
+        static_cast<int>(CardLayer::Overlay),
+        static_cast<int>(CardLayer::Base),
+        static_cast<int>(CardLayer::Floating),
+    };
+    for (int layerIdx : kShovelLayerOrder) {
+        if (removeAtLayer(layerIdx, false)) {
+            return true;
+        }
     }
     return false;
 }
@@ -640,6 +997,8 @@ int BattleWorld::GetRemainingTimeFrames() const {
 
 void BattleWorld::SetDifficultyHpRatio(float ratio) {
     hpRatio_ = ratio;
+    BattleSessionRules& rules = g_sessionRules[this];
+    rules.hasExplicitHpRatio = true;
 }
 
 bool BattleWorld::SetCellTerrain(int col, int row, TerrainType terrain) {
@@ -655,14 +1014,15 @@ bool BattleWorld::SetCellTerrain(int col, int row, TerrainType terrain) {
 EntityId BattleWorld::SpawnEnemy(const std::string& enemyId, int row, float xOverride,
                                  float hpMultiplier) {
     const EnemyDef* def = FindEnemyDef(enemyId);
+    const BossDef* bdef = (def == nullptr) ? FindBossDef(enemyId) : nullptr;
     std::unique_ptr<EnemyBase> enemy = BehaviorRegistry::Instance().CreateEnemy(enemyId);
     enemy->id = AllocId();
     enemy->enemyId = enemyId;
     enemy->gridRow = row;
     if (def != nullptr) {
         enemy->name = def->name;
-        enemy->hp = def->hp * hpMultiplier;
-        enemy->maxHp = def->hp * hpMultiplier;
+        enemy->hp = def->hp;
+        enemy->maxHp = def->hp;
         enemy->shieldHp = def->shield;
         enemy->shieldMaxHp = def->shield;
         enemy->moveSpeed = def->speed;
@@ -672,6 +1032,11 @@ EntityId BattleWorld::SpawnEnemy(const std::string& enemyId, int row, float xOve
         enemy->ashProof = def->ashProof;
         enemy->feature = def->feature;
         enemy->spriteName = def->spriteName;
+    } else if (bdef != nullptr) {
+        enemy->name = bdef->name;
+        enemy->isBoss = true;
+        enemy->hp = bdef->hp;
+        enemy->maxHp = bdef->hp;
     }
     const float spawnX = xOverride >= 0.0f ? xOverride : GridToWorld(GetCols(), row).x + 30.0f;
     enemy->x = spawnX;
@@ -683,6 +1048,29 @@ EntityId BattleWorld::SpawnEnemy(const std::string& enemyId, int row, float xOve
     EnemyBase* raw = enemy.get();
     enemies_.push_back(std::move(enemy));
     raw->OnCreate(*this);
+
+    // Single-pass post-OnCreate HP scaling matching upstream obj_enemy_parent/Step_2.gml:4-40:
+    // applies level/wave hpMultiplier AND 4-tier difficulty (0 -> 0.8x, 1/2 -> 1.0x, 3 -> 1.2x)
+    // across hp, maxHp, helmetHp, helmetMaxHp, shieldHp, and shieldMaxHp exactly once.
+    float diffMul = 1.0f;
+    auto rit = g_sessionRules.find(this);
+    if (rit != g_sessionRules.end() && !IsDifficultyHpExemptSubEntity(raw->enemyId)) {
+        if (rit->second.difficulty <= 0) {
+            diffMul = 0.8f;
+        } else if (rit->second.difficulty >= 3) {
+            diffMul = 1.2f;
+        }
+    }
+    const float safeHpMul = (hpMultiplier > 0.0f) ? hpMultiplier : 1.0f;
+    const float totalScale = safeHpMul * diffMul;
+    if (std::fabs(totalScale - 1.0f) > 0.0001f) {
+        raw->hp *= totalScale;
+        raw->maxHp *= totalScale;
+        raw->helmetHp *= totalScale;
+        raw->helmetMaxHp *= totalScale;
+        raw->shieldHp *= totalScale;
+        raw->shieldMaxHp *= totalScale;
+    }
     return raw->id;
 }
 
@@ -725,10 +1113,32 @@ EntityId BattleWorld::SpawnFlame(float x, float y, float targetY, int value) {
     f.id = AllocId();
     f.x = x;
     f.y = y;
-    f.targetY = targetY;
     f.value = value;
     f.lifeTimer = 600;
     f.collected = false;
+
+    FlamePhysicsRuntime phys{};
+    phys.fadeTimer = kFlameFadeDuration;
+    if (y < 0.0f) {
+        // Natural daytime sky flame (obj_flame mode == 0): constant 3.0 px/frame descent.
+        f.targetY = (targetY > y) ? targetY : 475.0f;
+        phys.isSkyFlame = true;
+        phys.isLanded = false;
+        phys.vx = 0.0f;
+        phys.vy = kSkyFlameFallSpeed;
+        phys.gravity = 0.0f;
+    } else {
+        // Plant-produced flame (obj_flame mode == 1): upward parabolic pop then land at y + 45.
+        f.targetY = (targetY > y + 5.0f) ? targetY : (y + 45.0f);
+        const float rx = static_cast<float>(NextRandomU32() % 10001u) / 10000.0f;
+        const float ry = static_cast<float>(NextRandomU32() % 10001u) / 10000.0f;
+        phys.isSkyFlame = false;
+        phys.isLanded = false;
+        phys.vx = -2.0f + rx * 4.0f;
+        phys.vy = -9.5f + ry * 2.5f;
+        phys.gravity = 0.45f;
+    }
+    g_flamePhysics[f.id] = phys;
     flames_.push_back(f);
     return f.id;
 }
@@ -744,6 +1154,7 @@ int BattleWorld::CollectFlamesNear(float x, float y, float radius) {
         if (std::sqrt(dx * dx + dy * dy) <= radius) {
             f.collected = true;
             total += f.value;
+            g_flamePhysics.erase(f.id);
         }
     }
     if (total > 0) {
@@ -761,6 +1172,7 @@ int BattleWorld::CollectAllFlames() {
         if (!f.collected) {
             f.collected = true;
             total += f.value;
+            g_flamePhysics.erase(f.id);
         }
     }
     if (total > 0) {
@@ -797,16 +1209,22 @@ CardBase* BattleWorld::FindFrontmostCardInCell(int col, int row) {
     if (cell == nullptr) {
         return nullptr;
     }
-    // Overlay(2) -> Main(1) -> Base(0); Floating (coffee) layer is never eaten.
+    // global.eat_order = ["shield", "shield_outer", "normal", "lilypad"]:
+    // Overlay(2) -> Main(1) -> Base(0); Floating ("coffee") layer is never eaten.
     for (int layer = static_cast<int>(CardLayer::Overlay); layer >= 0; --layer) {
         const EntityId id = cell->cardLayers[layer];
         if (id == kInvalidEntityId) {
             continue;
         }
         CardBase* c = FindCard(id);
-        if (c != nullptr && c->alive && c->hp > 0.0f && c->layer != CardLayer::Floating) {
-            return c;
+        if (c == nullptr || !c->alive || c->hp <= 0.0f || c->layer == CardLayer::Floating) {
+            continue;
         }
+        if ((c->cardId == "soda_bubble" || c->cardId == "cotton_candy") &&
+            cell->terrain != TerrainType::Lava) {
+            continue;
+        }
+        return c;
     }
     return nullptr;
 }
@@ -818,7 +1236,13 @@ EnemyBase* BattleWorld::FindNearestEnemyInRow(int row, float fromX, float maxRan
         if (!e->alive || e->hp <= 0.0f || e->gridRow != row) {
             continue;
         }
+        if (e->enemyId == "ghost_mouse" && e->feature == TargetFeature::Air) {
+            continue;
+        }
         if (!includeAir && e->feature == TargetFeature::Air) {
+            continue;
+        }
+        if (e->feature == TargetFeature::Underground) {
             continue;
         }
         const float dx = e->x - fromX;
@@ -866,10 +1290,44 @@ void BattleWorld::Step() {
     }
     ++battleTick_;
 
+    // Upstream obj_<boss>/Step_0.gml:15-19: once the final wave's primary BOSS(es) reach
+    // hp <= 0 (entering BOSS_STATE.DEATH animation), timer_pause = true freezes time_limit
+    // so the multi-second boss death animation can never trigger a timeout Defeat.
+    if (timeLimitFrames_ > 0) {
+        BattleSessionRules& rules = g_sessionRules[this];
+        const size_t effLimit = ComputeEffectiveWaveLimit(level_, rules.eliteUnlocked);
+        bool pauseCountdown = rules.finalBossDefeated;
+        if (!pauseCountdown && currentWaveIsBoss_ && currentWaveIdx_ + 1 >= effLimit) {
+            auto isSubBossPart = [](const std::string& eid) {
+                return eid == "mouse_train_1_body" || eid == "mouse_train_2_body" ||
+                       eid == "mouse_train_3_body" || eid == "thor_body" || eid == "iron_man";
+            };
+            bool sawPrimaryBoss = false;
+            bool allPrimaryDying = true;
+            for (const auto& e : enemies_) {
+                if (!e || !e->alive || !e->isBoss || isSubBossPart(e->enemyId)) {
+                    continue;
+                }
+                sawPrimaryBoss = true;
+                if (e->hp > 0.0f && e->bossState != BossState::Death) {
+                    allPrimaryDying = false;
+                    break;
+                }
+            }
+            if (sawPrimaryBoss && allPrimaryDying) {
+                pauseCountdown = true;
+            }
+        }
+        if (pauseCountdown) {
+            ++timeLimitFrames_;
+        }
+    }
+
     StepSkyFlames();
     StepWaveSpawner();
     StepEntities();
     StepRowGuards();
+    SpriteAnimSystem::StepBattleAnimations(*this);
     CleanupDeadEntities();
     CheckWinLose();
 
@@ -885,26 +1343,63 @@ void BattleWorld::StepSkyFlames() {
         ++skyFlameTimer_;
         if (skyFlameTimer_ >= kSkyFlameInterval) {
             skyFlameTimer_ = 0;
-            const float minX = kGridOffsetX;
-            const float maxX = kGridOffsetX + GetCols() * kGridCellSizeX;
-            const float t = static_cast<float>(NextRandomU32() % 10000u) / 10000.0f;
-            const float fx = minX + t * (maxX - minX);
-            const int row = NextRandomInt(0, GetRows() - 1);
-            SpawnFlame(fx, -40.0f, GridToWorld(0, row).y, 25);
+            // Upstream obj_flame/Create_0.gml:38-45: x in [750, 1600], ground_level in [250, 700].
+            const float tx = static_cast<float>(NextRandomU32() % 10001u) / 10000.0f;
+            const float ty = static_cast<float>(NextRandomU32() % 10001u) / 10000.0f;
+            const float fx = 750.0f + tx * (1600.0f - 750.0f);
+            const float fyTarget = 250.0f + ty * (700.0f - 250.0f);
+            SpawnFlame(fx, -40.0f, fyTarget, 25);
         }
     }
     for (auto& f : flames_) {
         if (f.collected) {
             continue;
         }
-        if (f.y < f.targetY) {
-            f.y = std::min(f.y + kSkyFlameFallSpeed, f.targetY);
+        auto pit = g_flamePhysics.find(f.id);
+        if (pit == g_flamePhysics.end()) {
+            FlamePhysicsRuntime fallback{};
+            fallback.isSkyFlame = (f.y < 0.0f);
+            fallback.isLanded = (f.y >= f.targetY);
+            fallback.vy = fallback.isSkyFlame ? kSkyFlameFallSpeed : 0.0f;
+            fallback.fadeTimer = kFlameFadeDuration;
+            pit = g_flamePhysics.emplace(f.id, fallback).first;
         }
-        --f.lifeTimer;
+        FlamePhysicsRuntime& phys = pit->second;
+        if (!phys.isLanded) {
+            f.x = std::clamp(f.x + phys.vx, 380.0f, 1860.0f);
+            f.y += phys.vy;
+            phys.vy += phys.gravity;
+            if ((phys.isSkyFlame && f.y >= f.targetY) ||
+                (!phys.isSkyFlame && phys.vy >= 0.0f && f.y >= f.targetY)) {
+                f.y = f.targetY;
+                phys.vx = 0.0f;
+                phys.vy = 0.0f;
+                phys.gravity = 0.0f;
+                phys.isLanded = true;
+            }
+        } else {
+            // Upstream obj_flame/Step_0.gml:10-18: lifespan (600f) + fade (30f) count ONLY after landing!
+            if (f.lifeTimer > 0) {
+                --f.lifeTimer;
+            } else if (phys.fadeTimer > 0) {
+                --phys.fadeTimer;
+            }
+        }
     }
     flames_.erase(std::remove_if(flames_.begin(), flames_.end(),
                                  [](const DroppedFlame& f) {
-                                     return f.collected || f.lifeTimer <= 0;
+                                     if (f.collected) {
+                                         g_flamePhysics.erase(f.id);
+                                         return true;
+                                     }
+                                     auto pit = g_flamePhysics.find(f.id);
+                                     const bool expired = (f.lifeTimer <= 0) &&
+                                                          (pit == g_flamePhysics.end() ||
+                                                           pit->second.fadeTimer <= 0);
+                                     if (expired && pit != g_flamePhysics.end()) {
+                                         g_flamePhysics.erase(pit);
+                                     }
+                                     return expired;
                                  }),
                   flames_.end());
 }
@@ -913,22 +1408,74 @@ void BattleWorld::StepWaveSpawner() {
     if (allWavesSpawned_) {
         return;
     }
-    if (level_.waves.empty()) {
+    BattleSessionRules& rules = g_sessionRules[this];
+    const size_t effectiveWaveLimit = ComputeEffectiveWaveLimit(level_, rules.eliteUnlocked);
+    if (effectiveWaveLimit == 0 || level_.waves.empty()) {
         allWavesSpawned_ = true;
         return;
     }
 
-    // hp_ratio early wave trigger: once the living non-boss enemies of the
-    // current subwave fall to hpRatio_ of its total HP, shorten the wave timer.
+    // Check BOSS wave exit condition (upstream obj_<boss>/Destroy_0.gml:7-18):
+    // once all active BOSSes in the current boss_wave are defeated, final boss wave wins
+    // immediately while mid-level boss waves (e.g. temple.json) resume normal wave progression.
+    if (currentWaveIsBoss_) {
+        bool hasAliveBoss = false;
+        for (const auto& e : enemies_) {
+            if (e && e->alive && e->hp > 0.0f && e->isBoss) {
+                hasAliveBoss = true;
+                break;
+            }
+        }
+        if (!hasAliveBoss) {
+            currentWaveIsBoss_ = false;
+            rules.bossWaveLooping = false;
+            if (currentWaveIdx_ + 1 >= effectiveWaveLimit) {
+                allWavesSpawned_ = true;
+                rules.finalBossDefeated = true;
+                waveCountdown_ = 0;
+                return;
+            }
+            ++currentWaveIdx_;
+            currentSubWaveIdx_ = 0;
+            // Upstream obj_<boss>/Destroy_0.gml:14-17: mid-level boss defeat advances
+            // current_wave += 1 and resets current_subwave = 0.
+            rules.uiCompletedWaves = static_cast<int>(currentWaveIdx_);
+            rules.uiSubwaveInWave = 0;
+            if (currentWaveIdx_ < level_.waves.size()) {
+                rules.uiCurrentWaveSubwaves =
+                    std::max(1, static_cast<int>(level_.waves[currentWaveIdx_].subwaves.size()));
+            }
+            if (rules.eliteUnlocked && level_.eliteWave > 0 &&
+                rules.uiCompletedWaves >= level_.eliteWave) {
+                rules.uiInEliteStage = true;
+            }
+            if (waveCountdown_ > 60) {
+                waveCountdown_ = 60;
+            }
+        }
+    }
+
+    if (currentWaveIdx_ >= effectiveWaveLimit) {
+        allWavesSpawned_ = true;
+        return;
+    }
+
+    // hp_ratio early wave trigger (obj_battle/Step_2.gml:45-50):
+    // difficulty 0/1 -> 0.2f, difficulty 2/3 -> 0.5f.
+    const float effHpRatio = rules.hasExplicitHpRatio
+                                 ? hpRatio_
+                                 : (rules.wasConfigured
+                                        ? ((rules.difficulty >= 2) ? 0.5f : 0.2f)
+                                        : hpRatio_);
     if (!currentWaveIsBoss_ && currentSubwaveTotalHp_ > 0.0f) {
         float livingHp = 0.0f;
         for (const auto& e : enemies_) {
-            if (!e->alive || e->hp <= 0.0f || e->isBoss || e->enemyId == "obstacle") {
+            if (!e->alive || e->hp <= 0.0f || e->isBoss || IsObstacleTargetEnemy(e->enemyId)) {
                 continue;
             }
-            livingHp += e->hp;
+            livingHp += e->hp + (UsesSplitHelmetHpPool(*e) ? std::max(0.0f, e->helmetHp) : 0.0f);
         }
-        if (livingHp <= hpRatio_ * currentSubwaveTotalHp_ &&
+        if (livingHp <= effHpRatio * currentSubwaveTotalHp_ &&
             currentWaveMaxFrames_ > currentWaveMinFrames_ &&
             waveCountdown_ < (currentWaveMaxFrames_ - currentWaveMinFrames_) &&
             waveCountdown_ > 30) {
@@ -938,50 +1485,239 @@ void BattleWorld::StepWaveSpawner() {
 
     if (waveCountdown_ > 0) {
         --waveCountdown_;
+        // Upstream obj_level_progress_bar/Step_2.gml:6:
+        // once current_wave >= elite_wave and wave_timer <= 1, switch progress bar to "elite" segment.
+        if (rules.eliteUnlocked && level_.eliteWave > 0 &&
+            level_.eliteWave < static_cast<int>(effectiveWaveLimit) &&
+            rules.uiCompletedWaves >= level_.eliteWave && waveCountdown_ <= 1) {
+            rules.uiInEliteStage = true;
+        }
+        return;
+    }
+
+    if (rules.eliteUnlocked && level_.eliteWave > 0 &&
+        level_.eliteWave < static_cast<int>(effectiveWaveLimit) &&
+        rules.uiCompletedWaves >= level_.eliteWave) {
+        rules.uiInEliteStage = true;
+    }
+
+    if (currentWaveIdx_ >= effectiveWaveLimit) {
+        allWavesSpawned_ = true;
         return;
     }
 
     const WaveConfig& wave = level_.waves[currentWaveIdx_];
     currentWave_ = static_cast<int>(currentWaveIdx_) + 1;
 
+    // Authoritative BOSS wave summon at col 10, x - 80 (obj_battle/Step_0.gml:142-160).
+    // Note: in upstream GML, BOSS waves enter level_stage == "boss" without firing obj_huge_wave_text.
+    if (wave.isBoss && rules.eliteUnlocked && !currentWaveIsBoss_) {
+        currentWaveIsBoss_ = true;
+        rules.bossWaveLooping = true;
+        const int maxRowIdx = std::max(0, GetRows() - 1);
+        if (!wave.bossId.empty()) {
+            const int bRow1 = NextRandomInt(0, maxRowIdx);
+            const float bX1 = GridToWorld(10, bRow1).x - 80.0f;
+            const float bMul1 = (wave.boss1HpModify > 0.0f) ? wave.boss1HpModify : 1.0f;
+            SpawnEnemy(wave.bossId, bRow1, bX1, bMul1);
+        }
+        if (!wave.boss2Id.empty()) {
+            const int bRow2 = NextRandomInt(0, maxRowIdx);
+            const float bX2 = GridToWorld(10, bRow2).x - 80.0f;
+            const float bMul2 = (wave.boss2HpModify > 0.0f) ? wave.boss2HpModify : 1.0f;
+            SpawnEnemy(wave.boss2Id, bRow2, bX2, bMul2);
+        }
+    }
+
+    // Upstream obj_battle/Step_0.gml:121-128 & 169-181:
+    // - First subwave after first_wave_delay plays snd_mouse_wave_attack (no banner) and advances
+    //   current_subwave += 1 while current_wave stays 0.
+    // - Subsequent non-boss trickle subwaves (current_subwave < total_subwaves - 1) advance
+    //   current_subwave += 1 silently.
+    // - The climax / last subwave of each non-boss wave (current_subwave == total_subwaves - 1)
+    //   increments current_wave += 1, resets current_subwave = 0, plays snd_mouse_wave_attack,
+    //   and spawns obj_huge_wave_text (frame 1 "最后一波啦" when current_wave == elite_wave,
+    //   or on the final wave when elite_wave <= 0).
+    if (!currentWaveIsBoss_ && !rules.bossWaveLooping) {
+        const size_t totalSubs = std::max<size_t>(1, wave.subwaves.size());
+        rules.uiCurrentWaveSubwaves = static_cast<int>(totalSubs);
+        const bool isVeryFirstSpawn = !rules.firstSubwaveSpawned;
+        rules.firstSubwaveSpawned = true;
+        const bool isWaveClimaxSubwave =
+            (currentSubWaveIdx_ + 1 >= totalSubs) && !(isVeryFirstSpawn && totalSubs == 1);
+        if (isVeryFirstSpawn && !isWaveClimaxSubwave) {
+            BattleEventBus::Instance().EmitSfx("snd_mouse_wave_attack", 0.85f);
+        }
+        if (!isWaveClimaxSubwave) {
+            rules.uiCompletedWaves = static_cast<int>(currentWaveIdx_);
+            rules.uiSubwaveInWave = static_cast<int>(currentSubWaveIdx_) + 1;
+        } else {
+            rules.uiCompletedWaves = static_cast<int>(currentWaveIdx_) + 1;
+            rules.uiSubwaveInWave = 0;
+            if (currentWaveIdx_ + 1 < effectiveWaveLimit) {
+                rules.uiCurrentWaveSubwaves = std::max(
+                    1, static_cast<int>(level_.waves[currentWaveIdx_ + 1].subwaves.size()));
+            }
+            BattleEventBus::Instance().EmitSfx("snd_mouse_wave_attack", 0.85f);
+            const bool isFinalWaveBanner =
+                (level_.eliteWave > 0)
+                    ? (rules.uiCompletedWaves == level_.eliteWave)
+                    : (rules.uiCompletedWaves == static_cast<int>(effectiveWaveLimit));
+            rules.pendingBanner.triggered = true;
+            rules.pendingBanner.isEliteWave = isFinalWaveBanner;
+            rules.pendingBanner.waveNumber = rules.uiCompletedWaves;
+        }
+    }
+
+    const int baseLevelMax = (level_.maxWaveFrames > 0) ? level_.maxWaveFrames : 1500;
+    const int baseLevelMin = (level_.minWaveFrames > 0) ? level_.minWaveFrames : 240;
+    int summonedSubMax = baseLevelMax;
+    int summonedSubMin = baseLevelMin;
+
     if (currentSubWaveIdx_ < wave.subwaves.size()) {
         const SubWaveConfig& sub = wave.subwaves[currentSubWaveIdx_];
+        summonedSubMin = (sub.minWaveFrames > 0) ? sub.minWaveFrames : baseLevelMin;
+        summonedSubMax = (sub.maxWaveFrames > 0) ? sub.maxWaveFrames : baseLevelMax;
+        if (currentWaveIsBoss_) {
+            if (sub.maxWaveFrames > 0 && sub.maxWaveFrames != baseLevelMax) {
+                summonedSubMax = sub.maxWaveFrames;
+            } else {
+                summonedSubMax = 10 * kLogicHz; // 600 frames boss subwave cycle
+            }
+        } else if (rules.difficulty >= 3 && !rules.isTowerCake) {
+            summonedSubMax = std::max(
+                1, static_cast<int>(std::lround(static_cast<float>(summonedSubMax) * 0.5f)));
+        }
+        currentWaveMinFrames_ = summonedSubMin;
+        currentWaveMaxFrames_ = summonedSubMax;
+
         if (!sub.spawns.empty()) {
             currentSubwaveTotalHp_ = 0.0f;
-            for (const auto& sp : sub.spawns) {
-                int row = sp.row;
-                if (row < 0 || row >= GetRows()) {
-                    row = NextRandomInt(0, GetRows() - 1);
+            const int rows = std::max(1, GetRows());
+            std::vector<int> rowEnemyCount(static_cast<size_t>(rows), 0);
+            std::vector<bool> rowsUsed(static_cast<size_t>(rows), false);
+
+            auto isRowWater = [&](int r) -> bool {
+                return r >= 0 && r < static_cast<int>(grid_.size()) &&
+                       !grid_[static_cast<size_t>(r)].empty() &&
+                       grid_[static_cast<size_t>(r)][0].terrain == TerrainType::Water;
+            };
+            auto enemyWantsWater = [&](const std::string& eid) -> bool {
+                if (const EnemyDef* ed = FindEnemyDef(eid)) {
+                    return ed->feature == TargetFeature::Water ||
+                           ed->feature == TargetFeature::Underwater;
                 }
-                const EntityId eid = SpawnEnemy(sp.enemyId, row, -1.0f, sp.hpMultiplier);
-                if (sp.enemyId != "obstacle") {
+                return false;
+            };
+
+            for (const auto& sp : sub.spawns) {
+                if (sp.enemyId.empty()) {
+                    continue;
+                }
+                // Deduplicate against wave.bossId / wave.boss2Id so BOSSes never double-spawn.
+                if (wave.isBoss && !wave.bossId.empty() &&
+                    (sp.isBoss || currentSubWaveIdx_ == 0) &&
+                    (sp.enemyId == wave.bossId ||
+                     (!wave.boss2Id.empty() && sp.enemyId == wave.boss2Id))) {
+                    continue;
+                }
+                if (sp.isBoss) {
+                    if (!rules.eliteUnlocked && level_.eliteWave > 0 &&
+                        level_.eliteWave < static_cast<int>(level_.waves.size())) {
+                        continue;
+                    }
+                    const int bRow = (sp.row >= 0 && sp.row < rows)
+                                         ? sp.row
+                                         : NextRandomInt(0, rows - 1);
+                    const float bX = GridToWorld(10, bRow).x - 80.0f;
+                    SpawnEnemy(sp.enemyId, bRow, bX, sp.hpMultiplier);
+                    continue;
+                }
+
+                // Water/land row compatibility & unused-row priority + 107px X-stagger queueing
+                // (obj_battle/Create_0.gml:268-367).
+                const bool wantsWater = enemyWantsWater(sp.enemyId);
+                int chosenRow = (sp.row >= 0 && sp.row < rows) ? sp.row : -1;
+                if (chosenRow >= 0 && isRowWater(chosenRow) != wantsWater) {
+                    chosenRow = -1;
+                }
+                if (chosenRow < 0) {
+                    std::vector<int> unusedMatching;
+                    std::vector<int> allMatching;
+                    for (int r = 0; r < rows; ++r) {
+                        if (isRowWater(r) == wantsWater) {
+                            allMatching.push_back(r);
+                            if (!rowsUsed[static_cast<size_t>(r)]) {
+                                unusedMatching.push_back(r);
+                            }
+                        }
+                    }
+                    if (!unusedMatching.empty()) {
+                        chosenRow = unusedMatching[static_cast<size_t>(
+                            NextRandomInt(0, static_cast<int>(unusedMatching.size()) - 1))];
+                    } else if (!allMatching.empty()) {
+                        chosenRow = allMatching[static_cast<size_t>(
+                            NextRandomInt(0, static_cast<int>(allMatching.size()) - 1))];
+                    } else {
+                        std::vector<int> unusedAny;
+                        for (int r = 0; r < rows; ++r) {
+                            if (!rowsUsed[static_cast<size_t>(r)]) {
+                                unusedAny.push_back(r);
+                            }
+                        }
+                        if (!unusedAny.empty()) {
+                            chosenRow = unusedAny[static_cast<size_t>(
+                                NextRandomInt(0, static_cast<int>(unusedAny.size()) - 1))];
+                        } else {
+                            chosenRow = NextRandomInt(0, rows - 1);
+                        }
+                    }
+                }
+
+                const int xOffset = rowEnemyCount[static_cast<size_t>(chosenRow)];
+                rowsUsed[static_cast<size_t>(chosenRow)] = true;
+                rowEnemyCount[static_cast<size_t>(chosenRow)]++;
+
+                const int spawnCol = std::max(9, GetCols()) + xOffset;
+                const float spawnX = GridToWorld(spawnCol, chosenRow).x + 30.0f;
+                const EntityId eid = SpawnEnemy(sp.enemyId, chosenRow, spawnX, sp.hpMultiplier);
+                if (!IsObstacleTargetEnemy(sp.enemyId)) {
                     if (const EnemyBase* e = FindEnemy(eid)) {
-                        currentSubwaveTotalHp_ += e->maxHp;
+                        currentSubwaveTotalHp_ +=
+                            e->maxHp + (UsesSplitHelmetHpPool(*e) ? std::max(0.0f, e->helmetMaxHp) : 0.0f);
                     }
                 }
             }
-            currentWaveMinFrames_ = sub.minWaveFrames;
-            currentWaveMaxFrames_ = sub.maxWaveFrames;
-            currentWaveIsBoss_ = wave.isBoss;
         }
-        ++currentSubWaveIdx_;
     }
 
-    if (currentSubWaveIdx_ < wave.subwaves.size()) {
-        waveCountdown_ = wave.subwaves[currentSubWaveIdx_].delayFrames;
+    if (currentWaveIsBoss_) {
+        ++currentSubWaveIdx_;
+        if (currentSubWaveIdx_ >= wave.subwaves.size()) {
+            currentSubWaveIdx_ = 0;
+        }
+        waveCountdown_ = summonedSubMax;
     } else {
-        ++currentWaveIdx_;
-        currentSubWaveIdx_ = 0;
-        if (currentWaveIdx_ < level_.waves.size()) {
-            const WaveConfig& next = level_.waves[currentWaveIdx_];
-            waveCountdown_ = next.subwaves.empty() ? kLogicHz : next.subwaves[0].delayFrames;
+        ++currentSubWaveIdx_;
+        if (currentSubWaveIdx_ < wave.subwaves.size()) {
+            waveCountdown_ = summonedSubMax;
         } else {
-            allWavesSpawned_ = true;
+            ++currentWaveIdx_;
+            currentSubWaveIdx_ = 0;
+            rules.bossWaveLooping = false;
+            if (currentWaveIdx_ < effectiveWaveLimit) {
+                waveCountdown_ = summonedSubMax;
+            } else {
+                allWavesSpawned_ = true;
+                waveCountdown_ = 0;
+            }
         }
     }
 }
 
 void BattleWorld::StepEntities() {
+    SpriteAnimSystem::ClearTransientProjectiles();
+
     // Capture sizes so entities spawned during a step start next frame (except
     // bullets fired this frame, which are stepped after cards/enemies below).
     for (size_t i = 0, n = cards_.size(); i < n; ++i) {
@@ -990,10 +1726,15 @@ void BattleWorld::StepEntities() {
         }
     }
     for (size_t i = 0, n = enemies_.size(); i < n; ++i) {
-        if (enemies_[i]->alive) {
-            enemies_[i]->OnStep(*this);
+        EnemyBase* e = enemies_[i].get();
+        if (e != nullptr && e->alive) {
+            const bool wasFrozenBefore = (e->isFrozen || e->frozenTimer > 0);
+            e->OnStep(*this);
+            SyncEnemyUnfreezeAfterStep(*e, wasFrozenBefore);
         }
     }
+
+    g_activeStepMapObjects = &mapObjects_;
     for (size_t i = 0, n = bullets_.size(); i < n; ++i) {
         if (bullets_[i]->alive) {
             bullets_[i]->OnStep(*this);
@@ -1002,6 +1743,45 @@ void BattleWorld::StepEntities() {
     for (size_t i = 0, n = mapObjects_.size(); i < n; ++i) {
         if (mapObjects_[i]->alive) {
             mapObjects_[i]->OnStep(*this);
+        }
+    }
+    g_activeStepMapObjects = nullptr;
+
+    // Ensure any collidesObstacle Land bullet overlapping a raw Blocked cell (or a non-consuming
+    // map object on a Blocked cell) is still terminated on this tick.
+    for (const auto& up : bullets_) {
+        BulletBase* b = up.get();
+        if (b == nullptr || !b->alive || !b->collidesObstacle || b->targetType != TargetFeature::Land) {
+            continue;
+        }
+        if (b->row < 0 || b->row >= GetRows()) {
+            continue;
+        }
+        const GridCoord gc = WorldToGrid(b->x, GridToWorld(0, b->row).y);
+        if (!gc.valid) {
+            continue;
+        }
+        const GridCell* cell = GetCell(gc.col, b->row);
+        if (cell != nullptr && cell->terrain == TerrainType::Blocked &&
+            std::fabs(b->x - GridToWorld(gc.col, b->row).x) <= kObstacleHitRadius) {
+            bool occupiedByShootableSubEntity = false;
+            for (const auto& eu : enemies_) {
+                const EnemyBase* e = eu.get();
+                if (e != nullptr && e->alive && e->hp > 0.0f &&
+                    e->gridCol == gc.col && e->gridRow == b->row) {
+                    const std::string& id = e->enemyId;
+                    if (id == "pharaoh_coffin" || id == "mario_pipeline" || id == "pharaoh_bandage" ||
+                        id == "angelababy_diamond" || id == "beverage_skill_1_bullet" ||
+                        id == "ice_giant_mouse_ice_spike" || id == "ice_giant_mouse_ice_barrier" ||
+                        id == "snow_giant_mouse_grave") {
+                        occupiedByShootableSubEntity = true;
+                        break;
+                    }
+                }
+            }
+            if (!occupiedByShootableSubEntity) {
+                b->alive = false;
+            }
         }
     }
 }
@@ -1024,7 +1804,7 @@ void BattleWorld::StepRowGuards() {
                 if (std::fabs(e->x - g.x) > kRowGuardTriggerRange) {
                     continue;
                 }
-                if (IsRowGuardIgnored(e->enemyId) || IsRowGuardTargetIgnored(e->enemyId)) {
+                if (e->isBoss || IsRowGuardIgnored(e->enemyId) || IsRowGuardTargetIgnored(e->enemyId)) {
                     continue;
                 }
                 g.state = RowGuardState::Awake;
@@ -1044,15 +1824,19 @@ void BattleWorld::StepRowGuards() {
                 if (std::fabs(e->x - g.x) > kRowGuardTriggerRange) {
                     continue;
                 }
-                if (IsRowGuardIgnored(e->enemyId)) {
+                if (e->isBoss || IsRowGuardIgnored(e->enemyId)) {
                     continue;
                 }
                 const std::string fxSprite = e->spriteName.empty() ? "spr_normal_mouse" : e->spriteName;
+                const int fxFrame = std::max(0, static_cast<int>(e->animIndex));
                 const float fxX = e->x;
                 const float fxY = e->y;
+                const int fxRow = e->gridRow;
+                const float kbVx = static_cast<float>(NextRandomInt(22, 25));
+                const float kbVy = -static_cast<float>(NextRandomInt(22, 25));
                 e->hp = 0.0f;
                 e->alive = false;
-                BattleEventBus::Instance().EmitVfx(fxSprite, fxX, fxY, 1.6f, 18);
+                SpawnRowGuardKnockbackVisual(fxSprite, fxFrame, fxX, fxY + 34.0f, fxRow, kbVx, kbVy);
                 BattleEventBus::Instance().EmitSfx("snd_hit3", 0.7f);
             }
         }
@@ -1147,10 +1931,158 @@ void BattleWorld::CheckWinLose() {
             return;
         }
     }
-    if (allWavesSpawned_ && enemies_.empty()) {
-        outcome_ = BattleOutcome::Victory;
+    if (allWavesSpawned_) {
+        auto rit = g_sessionRules.find(this);
+        if (rit != g_sessionRules.end() && rit->second.finalBossDefeated) {
+            outcome_ = BattleOutcome::Victory;
+            return;
+        }
+        bool hasLivingNonObstacle = false;
+        for (const auto& e : enemies_) {
+            if (e && e->alive && e->hp > 0.0f && !IsObstacleTargetEnemy(e->enemyId)) {
+                hasLivingNonObstacle = true;
+                break;
+            }
+        }
+        if (!hasLivingNonObstacle) {
+            outcome_ = BattleOutcome::Victory;
+        }
     }
 }
+
+namespace SpriteAnimSystem {
+
+void ConfigureBattleSessionRules(const BattleWorld& world, bool eliteUnlocked,
+                                 int difficulty, bool isTowerCake) {
+    BattleSessionRules& rules = g_sessionRules[&world];
+    rules.eliteUnlocked = eliteUnlocked;
+    rules.difficulty = ClampInt(difficulty, 0, 3);
+    rules.isTowerCake = isTowerCake;
+    rules.wasConfigured = true;
+    rules.hasExplicitHpRatio = false;
+    if (rules.levelTotalWaves <= 0) {
+        rules.levelTotalWaves = std::max(1, world.GetTotalWaves());
+    }
+}
+
+int GetEffectiveBattleTotalWaves(const BattleWorld& world) {
+    auto it = g_sessionRules.find(&world);
+    if (it == g_sessionRules.end()) {
+        return std::max(1, world.GetTotalWaves());
+    }
+    const BattleSessionRules& rules = it->second;
+    const int total = (rules.levelWaveCount > 0)
+                          ? rules.levelWaveCount
+                          : std::max(1, world.GetTotalWaves());
+    if (!rules.eliteUnlocked && rules.levelEliteWave > 0 && rules.levelEliteWave < total) {
+        return rules.levelEliteWave;
+    }
+    return std::max(1, total);
+}
+
+BattleWaveProgressInfo QueryBattleWaveProgress(const BattleWorld& world) {
+    BattleWaveProgressInfo info{};
+    const int effTotal = std::max(1, GetEffectiveBattleTotalWaves(world));
+    auto it = g_sessionRules.find(&world);
+    if (it == g_sessionRules.end()) {
+        const int cur = std::clamp(world.GetCurrentWave(), 0, effTotal);
+        info.displayWaveNumber = cur;
+        info.completedWavesInSegment = cur;
+        info.segmentTotalWaves = effTotal;
+        info.segmentProgress =
+            std::clamp(static_cast<float>(cur) / static_cast<float>(effTotal), 0.0f, 1.0f);
+        return info;
+    }
+
+    const BattleSessionRules& rules = it->second;
+    info.inBossStage = rules.bossWaveLooping;
+    const bool hasTwoSegments =
+        rules.eliteUnlocked && rules.levelEliteWave > 0 && rules.levelEliteWave < effTotal;
+    const int eliteBoundary = hasTwoSegments ? rules.levelEliteWave : effTotal;
+    info.inEliteStage = hasTwoSegments && rules.uiInEliteStage;
+
+    const int totalSubs = std::max(1, rules.uiCurrentWaveSubwaves);
+    int dispWave = std::clamp(rules.uiCompletedWaves, 0, effTotal);
+    if (rules.uiCompletedWaves == effTotal - 1 && rules.uiSubwaveInWave >= totalSubs) {
+        dispWave = effTotal;
+    }
+    info.displayWaveNumber = dispWave;
+
+    if (!info.inEliteStage) {
+        const int segWaves = std::max(1, eliteBoundary);
+        const int doneInSeg = std::clamp(rules.uiCompletedWaves, 0, segWaves);
+        const float subFrac =
+            (doneInSeg < segWaves)
+                ? (static_cast<float>(std::clamp(rules.uiSubwaveInWave, 0, totalSubs)) /
+                   static_cast<float>(totalSubs))
+                : 0.0f;
+        info.segmentTotalWaves = segWaves;
+        info.completedWavesInSegment = doneInSeg;
+        info.segmentProgress =
+            std::clamp((static_cast<float>(doneInSeg) + subFrac) / static_cast<float>(segWaves),
+                       0.0f, 1.0f);
+    } else {
+        const int segWaves = std::max(1, effTotal - eliteBoundary);
+        const int doneInSeg = std::clamp(rules.uiCompletedWaves - eliteBoundary, 0, segWaves);
+        const float subFrac =
+            (doneInSeg < segWaves)
+                ? (static_cast<float>(std::clamp(rules.uiSubwaveInWave, 0, totalSubs)) /
+                   static_cast<float>(totalSubs))
+                : 0.0f;
+        info.segmentTotalWaves = segWaves;
+        info.completedWavesInSegment = doneInSeg;
+        info.segmentProgress =
+            std::clamp((static_cast<float>(doneInSeg) + subFrac) / static_cast<float>(segWaves),
+                       0.0f, 1.0f);
+    }
+    return info;
+}
+
+bool DrainWaveBannerEvent(const BattleWorld& world, WaveBannerEvent& outEvent) {
+    auto it = g_sessionRules.find(&world);
+    if (it == g_sessionRules.end() || !it->second.pendingBanner.triggered) {
+        outEvent = WaveBannerEvent{};
+        return false;
+    }
+    outEvent = it->second.pendingBanner;
+    it->second.pendingBanner = WaveBannerEvent{};
+    return true;
+}
+
+bool IsFlameLanded(EntityId flameId) {
+    auto it = g_flamePhysics.find(flameId);
+    return it != g_flamePhysics.end() && it->second.isLanded;
+}
+
+float GetFlameAlpha(EntityId flameId) {
+    auto it = g_flamePhysics.find(flameId);
+    if (it == g_flamePhysics.end()) {
+        return 1.0f;
+    }
+    return std::clamp(
+        static_cast<float>(it->second.fadeTimer) / static_cast<float>(kFlameFadeDuration),
+        0.0f, 1.0f);
+}
+
+bool ReplaceCardAtLayer(BattleWorld& world, int col, int row, CardLayer layer) {
+    if (layer == CardLayer::Floating || !world.IsInsideGrid(col, row)) {
+        return false;
+    }
+    g_shovelExactLayerOverride = static_cast<int>(layer);
+    const bool removed = world.ShovelCell(col, row);
+    g_shovelExactLayerOverride = -1;
+    return removed;
+}
+
+std::string GetBattlePrevPlacedCardId(const BattleWorld& world) {
+    auto it = g_sessionRules.find(&world);
+    if (it == g_sessionRules.end()) {
+        return {};
+    }
+    return it->second.prevPlacedCardId;
+}
+
+} // namespace SpriteAnimSystem
 
 // --- Rendering -------------------------------------------------------------
 

@@ -31,7 +31,7 @@
 ### 1. 引擎彻底原生重写
 - **从 GameMaker Studio 2 / GML 到纯原生 C++17**：全部战斗逻辑、UI 布局、动画状态机与存档系统均以确定性 60Hz C++17 重写，编译选项 `-std=c++17 -fno-exceptions -Wall -Wextra`。
 - **零 WebView、零商业引擎黑盒**：渲染走 **OpenGL ES 3.0+**（8 槽多纹理实例化合批），音频走 **OHAudio** 48kHz 低时延混音，文字走 **OH_Drawing / HarmonyOS Sans** 光栅化，生命周期与窗口管理完全基于 HarmonyOS NDK。
-- **双端同源**：`entry/src/main/cpp/` 同一套核心源码同时编译为 HarmonyOS `libfvm_native.so` 与 macOS 宿主机 Headless 测试可执行文件，19 个套件 / 3,810 项断言保护经典行为不回归。
+- **双端同源**：`entry/src/main/cpp/` 同一套核心源码同时编译为 HarmonyOS `libfvm_native.so` 与 macOS 宿主机 Headless 测试可执行文件，27 个套件 / 12,522 项断言保护经典行为不回归。
 
 ### 2. `FVMPAK01` 离线资产编译管线
 - 从同仓上游 `.yyp` / `.gml` / `sprites/` / `sounds/` / `datafiles/` 自动抽取：
@@ -44,11 +44,12 @@
 ### 3. 内容与经典体验 1:1 对齐至 `v3.2.0`
 - **9 大章节 / 163 节点 / 310 关卡**：包含第 9 章「雷雪探险」、`snowstorm` 5×5 暴风雪冻结/减速、5 波雪地先锋与 Olaf / 冰霜巨人 / Elsa 三位雪地首领。
 - **86 张卡牌 / 219 转职形态 / 86×9 技能**：含 `sea_salt` 解冻解石化海盐护盾、`ice_cream_pult` 大雪糕溅射冰冻。
-- **172 种敌人 / 43 位多阶段 BOSS**：无白名单豁免全量注册，含子实体、护盾、召唤与弹幕阶段。
-- **英雄主角 + 18 武器 + 18 宝石**：3 武器槽、每武器 3 宝石槽、主动宝石技能与战场部署/铲子回收。
-- **完整元游戏**：魔塔蛋糕 142 关、86 卡 / 69 关 / 125 敌情报岛、30 道食神谱（3 阶×10）、93 项任务、77 种商城/营地商品、26 套时装、猫博士实验室 JSON 关卡工坊。
-- **4399 官方版场景融合**：美味镇 6 大建筑直点热区（含悬停暖金高亮 + 名称铭牌）、合成屋四叶草 `0~4` 阶倍率（`1.0/1.2/1.4/1.8/2.0`）+ 实时成功率 `%` + `≥6★` 掉星风险与保级保险。
-- **PC 存档双向无损互通**：支持上游 PC 版 `v1.4 ~ v1.9` `saveN.json` 自动迁移导入与标准 `v1.9` 导出备份，经 HarmonyOS `DocumentViewPicker` 选择文件；5 存档槽与 6 套自定义编队持久化。
+- **172 种敌人 / 43 位多阶段 BOSS / 40 类子实体**：无白名单豁免全量注册，完整还原滑板/滑雪/青蛙王子起跳翻越、巨人/魔术抛投小鬼抛物线、罐头鼠落地缓冲等全量多阶段动作帧（零一帧瞬移），含防具抛物线旋转掉落（`ArmorDropVisual`）、倒地渐隐（`DyingEnemyVisual`）、飞碟鼠全场 90% 减伤、雷神 `thor_body` 与蜗牛粘液/岩浆 `2x` 地面移速区。
+- **`SpriteAnimSystem` 1,507 精灵状态机与物理动效**：逐帧对齐全部 86 卡/时装/休眠唤醒（`Sleep -> Awake -> Idle`）、172 敌/43 BOSS/子实体与 167 弹体帧段及 `flash_speed`；卡片攻击前摇→精确子帧出弹同步、抛投/追踪弹飞行自转与俯仰、火苗抛物线落地后 60 帧自动拾取。
+- **英雄主角 + 18 武器 + 18 宝石**：原版 `1.6x` 缩放与 `(drawX - 10, drawY - 100)` 主武器 `0..7 / 8..13` 帧锁手持渲染（含浮空移动平台 120Hz 插值与震屏零误差同步）、空水格自动免费补木盘、3 武器槽×3 宝石槽、`flame_recover_gem` 左侧自动冷却 HUD 与二段式主动宝石特效。
+- **完整元游戏与 100% 确定性合成屋**：魔塔蛋糕 142 关、情报岛（86 卡 / 69 关 / 172 敌展示，支持技能倍率与火苗产量实时预览）、30 道食神谱（碎片解锁槽位）、93 项任务（单局挑战防跨局拼凑）、77 种商城/营地商品、26 套时装、背包卡片/宝石 `0..maxStar / maxShape` 自由回调编辑、猫博士实验室（自动扫描加载上游 `datafiles/laboratory/*.json` 9 关 + 内置模板 + 沙箱工坊，点击进入备战室自由配卡开战），以及严格对齐上游的 **100% 确定性合成屋**（香料 + 四叶草 + 金币 + 星级上限门禁，零随机掉星）。
+- **美味镇直点热区、`GuiStack` 三档 UI 动效与 4 档难度**：美味镇 6 大建筑直点热区（悬停暖金高亮 + 名称铭牌）；`GuiStack.gml` 三档 UI 动效（`cfg_ui_anim = 0/1/2`：黑场换房过渡、弹窗缓出滑入/滑出、标签页方向滑动、时装与难度 `DrawSprClippedH` 横向硬裁剪滑动）；4 档难度（`美味级 / 火山级 / 浮空级 / 星际级`）单次结算与未解锁精英段（`!eliteUnlocked`）`elite_wave` 截止获胜；原版 `Tab` 铲子（`Main -> Overlay -> Base -> Floating`）与 21 卡槽全键位改键。
+- **全局配置解耦与 PC 存档双向无损互通**：全局 `saves/config.json`（音量、静音、难度、`cfg_ui_anim`、独立卡片/敌人血条开关、22 项快捷键）与 5 角色存档槽 `saves/save0.json..save4.json` 解耦（切槽或清空存档绝不丢失全局设置，Lv.1 原版初始存档含 4 张 0 星卡与 5 卡槽）；支持上游 PC 版 `v1.4 ~ v1.9` 自动迁移导入与标准 `v1.9` 导出备份，经 HarmonyOS `DocumentViewPicker` 选择文件，6 套自定义编队持久化。
 
 ---
 
@@ -59,7 +60,7 @@
 - **FFRT 异步图集预热与双帧防抖**：`SpriteAtlasManager` 在 OHOS 上经 FFRT 后台解码 WebP 页；`EvictToBudget` 同时钉住当前帧与紧邻上一帧热页，激战帧首不再重复解码抖动。
 - **2× Retina 文字与清晰排版**：整数 2× 超采样光栅化（`HarmonyOS Sans SC / Digit`）与 `TextAtlasCache` LRU 缓存；`CleanInk` 无描边深墨样式 + `DrawTextAligned` 任意锚点右对齐/垂直居中，彻底解决浅底糊字、金币撞 `G`、魔塔/背包/实验室/战斗 HUD 溢出问题。
 - **OHAudio 混音与 HMS 场景感知**：48kHz BGM/SFX 独立原子增益；`GameServiceKit`（`HMS_GamePerformance`）动态符号可选解析，初始化/开关/房间切换时上报包-配置-场景信息，缺失时优雅降级。
-- **多形态设备适配**：Phone / Tablet / 折叠屏动态视口 / 2in1 PC；支持键鼠快捷键 `1~0, Q, ZXC, Shift, Space, F3`、滚轮、右键取消、系统返回键逐级拦截；暖金放射光芒分层应用图标（`layered_image` = `foreground.png` + `background.png`）与 `startIcon.png`、中/英/简多语言、`#14100C` 启动背景。
+- **多形态设备适配**：Phone / Tablet / 折叠屏动态视口 / 2in1 PC；支持键鼠快捷键 `Tab`（铲子）、`1~0 / Q~Y / A~G`（21 卡槽，支持 22 项自定义改键）、`Z/X/C`、`Shift`、`Space`、`F3`、滚轮、右键取消、系统返回键逐级拦截；暖金放射光芒分层应用图标（`layered_image` = `foreground.png` + `background.png`）与 `startIcon.png`、中/英/简多语言、`#14100C` 启动背景。
 
 ---
 
@@ -74,7 +75,7 @@ FVM/
 │   ├── src/main/ets/            # EntryAbility / Index / NativeBridge / MemoryBridge
 │   ├── src/main/resources/      # 多语言、颜色、base profile、rawfile（data/packs 由管线生成并忽略入库）
 │   └── build/                   # 构建产物（忽略）
-├── tests/headless/              # macOS 宿主机 Headless 单测（19 套件 / 3,810 断言）
+├── tests/headless/              # macOS 宿主机 Headless 单测（27 套件 / 12,522 断言）
 ├── tools/port_pipeline/         # 离线资产管线（extract_tables / pack_atlases / convert_audio / verify_assets）
 ├── scripts/                     # build_and_deploy.sh / rebuild_assets.sh / sync_upstream.sh + 上游 GML 脚本
 ├── docs/                        # 移植与架构文档（ARCHITECTURE_BLUEPRINT.md 为 125 行历史宪法）
@@ -126,7 +127,7 @@ FVM/
 /Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/build-tools/cmake/bin/cmake --build tests/build -j 4
 ./tests/build/fvm_headless_tests
 ```
-当前基线：**19 套件 / 3,810 项断言全部通过**，`-std=c++17 -fno-exceptions -Wall -Wextra` 零警告。
+当前基线：**27 套件 / 12,522 项断言全部通过**，`-std=c++17 -fno-exceptions -Wall -Wextra` 零警告。
 
 ---
 
@@ -165,7 +166,7 @@ git pull --ff-only
 
 欢迎提交 Issue / PR 改进 HarmonyOS 适配、渲染性能、排版细节与上游同步。提交前请确保：
 1. `./scripts/rebuild_assets.sh --verify-only` 通过；
-2. Headless 19 套件全绿且零编译警告；
+2. Headless 27 套件全绿且零编译警告；
 3. 不提交 `build-profile.local.json5`、`local.properties`、签名证书或生成的 `rawfile/{data,packs}/`；
 4. 保留上游版权与协议声明，新增原生代码以 GPL-3.0 发布。
 

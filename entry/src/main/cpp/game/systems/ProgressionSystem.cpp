@@ -3,6 +3,9 @@
 #include "engine/JsonLite.h"
 #include "platform/OhosLog.h"
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -290,11 +293,86 @@ void ParseLevelDropEntry(const JsonValue& obj, LevelDropTable& out) {
 }
 
 bool IsBombCardId(const std::string& cid) {
-    return cid == "coke_bomb" || cid == "ice_bucket_bomb" || cid == "kettle_bomb" ||
-           cid == "mouse_clip" || cid == "flour_sack" || cid == "chili_powder" ||
-           cid == "wine_bottle_bomb" || cid == "skewer_bomb" || cid == "whisky_bomb" ||
-           cid == "aquarius_elve" || cid == "bull_firework" || cid == "rabbit_lantern" ||
-           cid == "delicacy_firework";
+    // Matches obj_task_manager/Create_0.gml card_group.bomb 1:1.
+    return cid == "coke_bomb" || cid == "kettle_bomb" || cid == "flour_sack" ||
+           cid == "steel_wool" || cid == "mouse_clip" || cid == "wine_bottle_bomb" ||
+           cid == "skewer_bomb" || cid == "whisky_bomb" || cid == "aquarius_elve" ||
+           cid == "chili_powder" || cid == "rabbit_lantern" || cid == "delicacy_firework";
+}
+
+bool IsSlotUnlockRewardLevel(const std::string& levelId) {
+    // Matches obj_battle_pause_manager/Create_0.gml:9 unlock_slot_levels (+1 slot on first clear).
+    return levelId == "cookie_island" || levelId == "salad_island_land" ||
+           levelId == "salad_island_water" || levelId == "champagne_island_land" ||
+           levelId == "champagne_island_water" || levelId == "cocoa_island_daytime" ||
+           levelId == "curry_island_night";
+}
+
+bool EnsureParentDirs(const std::string& filePath) {
+    if (filePath.empty()) return false;
+    std::string accum;
+    accum.reserve(filePath.size());
+    for (size_t i = 0; i < filePath.size(); ++i) {
+        const char ch = filePath[i];
+        if ((ch == '/' || ch == '\\') && i > 0) {
+            struct stat st{};
+            if (::stat(accum.c_str(), &st) != 0) {
+                if (::mkdir(accum.c_str(), 0755) != 0) {
+                    if (::stat(accum.c_str(), &st) != 0) return false;
+                }
+            }
+        }
+        accum.push_back(ch);
+    }
+    return true;
+}
+
+bool IsGlobalConfigMetaKey(const std::string& key) {
+    return key == "pc_difficulty" || key == "pc_save_slot" ||
+           (key.size() >= 4 && key.compare(0, 4, "cfg_") == 0);
+}
+
+std::string MapIniSettingKeyToMetaKey(const std::string& iniKey) {
+    if (iniKey == "difficulty") return "pc_difficulty";
+    if (iniKey == "save_slot") return "pc_save_slot";
+    if (iniKey == "music_volume") return "cfg_bgm_vol";
+    if (iniKey == "sound_volume") return "cfg_sfx_vol";
+    if (iniKey == "screen_shake") return "cfg_screen_shake";
+    if (iniKey == "screen_flash") return "cfg_screen_flash";
+    if (iniKey == "card_hpbar") return "cfg_card_hp_bar";
+    if (iniKey == "enemy_hpbar") return "cfg_enemy_hp_bar";
+    if (iniKey == "quick_placement") return "cfg_quick_place";
+    if (iniKey == "replace_placement") return "cfg_replace_place";
+    if (iniKey == "lose_focus_pause") return "cfg_lose_focus_pause";
+    if (iniKey == "ui_anim") return "cfg_ui_anim";
+    if (iniKey == "fullscreen") return "cfg_fullscreen";
+    if (iniKey == "tex_fliter" || iniKey == "tex_filter") return "cfg_tex_filter";
+    if (iniKey == "borderless_window") return "cfg_borderless_window";
+    if (IsGlobalConfigMetaKey(iniKey)) return iniKey;
+    return "";
+}
+
+void SyncLevelGatedTaskHeads(SaveData& save, const std::vector<TaskDef>& tasks) {
+    auto unlockHead = [&](const char* tid) {
+        if (tasks.empty()) {
+            save.settings[std::string("task_unlocked:") + tid] = true;
+            return;
+        }
+        for (const auto& t : tasks) {
+            if (t.id == tid) {
+                save.settings[std::string("task_unlocked:") + tid] = true;
+                return;
+            }
+        }
+    };
+    if (save.playerLevel >= 20) {
+        unlockHead("undersea_level_0");
+        unlockHead("camp_level_0");
+        unlockHead("desert_level_0");
+    }
+    if (save.playerLevel >= 36) {
+        unlockHead("ruins_level_0");
+    }
 }
 
 bool IsFishboneCardId(const std::string& cid) {
@@ -432,7 +510,9 @@ const CardStatBonus* CookbookBonuses::FindCardBonus(const std::string& cardId) c
 CardDef CookbookBonuses::ApplyToCardDef(const CardDef& base) const {
     CardDef out = base;
     const CardStatBonus* cb = FindCardBonus(base.id);
-    if (!cb && !(grapeWineFastGrow && base.id == "goblet_lamp")) {
+    const bool isGobletFastGrow = (grapeWineFastGrow && base.id == "goblet_lamp");
+    const bool isCherryPudding = (base.id == "cherry_pudding");
+    if (!cb && !isGobletFastGrow && !isCherryPudding) {
         return out;
     }
     for (auto& shape : out.shapes) {
@@ -443,12 +523,18 @@ CardDef CookbookBonuses::ApplyToCardDef(const CardDef& base) const {
                 const int newCost = static_cast<int>(std::lround(static_cast<float>(shape.cost[s]) * cb->costMul)) + cb->costAdd;
                 shape.cost[s] = std::max(0, newCost);
                 const int newCd = static_cast<int>(std::lround(static_cast<float>(shape.cooldown[s]) * cb->cooldownMul)) + cb->cooldownAddFrames;
-                shape.cooldown[s] = std::max(30, newCd);
+                shape.cooldown[s] = std::max(1, newCd);
                 const int newCycle = static_cast<int>(std::lround(static_cast<float>(shape.cycle[s]) * cb->cycleMul)) + cb->cycleAddFrames;
-                shape.cycle[s] = std::max(6, newCycle);
+                shape.cycle[s] = std::max(1, newCycle);
             }
-            if (grapeWineFastGrow && base.id == "goblet_lamp") {
-                shape.cycle[s] = std::max(30, static_cast<int>(std::lround(static_cast<float>(shape.cycle[s]) * 0.90f)));
+            if (isGobletFastGrow) {
+                // Upstream obj_goblet_lamp/Create_0.gml:23 reduces grow_time from 90*60 to 60*60 frames.
+                shape.range[s] = 60.0f * 60.0f;
+            }
+            if (isCherryPudding) {
+                // Upstream obj_cherry_pudding/Step_0.gml:10 & Other_11.gml: self-heal (+10/s) and
+                // 250px x +-1 row TrueDamage reflect activate across all shapes iff pineapple_pudding is equipped.
+                shape.range[s] = pineapplePuddingReflect ? 250.0f : 0.0f;
             }
         }
     }
@@ -1372,20 +1458,41 @@ std::vector<std::string> ProgressionSystem::GetGemStatLines(
 // ============================================================================
 
 void ProgressionSystem::EnsureStarterUnlocks(SaveData& save, const DataCatalog& catalog) const {
-    if (save.version < 1.8) save.version = 1.8;
+    if (save.version < 1.9) save.version = 1.9;
     if (save.playerLevel < 1) save.playerLevel = 1;
     if (save.playerExp < 0) save.playerExp = 0;
     if (save.gold < 0) save.gold = 0;
     if (save.campCurrency < 0) save.campCurrency = 0;
+    save.maxSkillLevel = std::clamp(save.maxSkillLevel, 0, 8);
 
-    const bool brandNew = save.cards.empty() && save.clearedLevels.empty() && save.gold == 0;
-    if (brandNew) {
-        save.gold = 1000;
-        AddMaterial(save, "natural_spices", 20);
-        AddMaterial(save, "less_crystal", 10);
+    // Ensure upstream reset_file baseline metadata defaults without granting free resources.
+    if (save.pcMeta.find("pc_item_shovel") == save.pcMeta.end()) {
+        save.pcMeta["pc_item_shovel"] = "normal";
+    }
+    if (save.pcMeta.find("pc_item_max_card_level") == save.pcMeta.end()) {
+        save.pcMeta["pc_item_max_card_level"] = "0";
+    }
+    if (save.pcMeta.find("pc_item_max_gem_level") == save.pcMeta.end()) {
+        save.pcMeta["pc_item_max_gem_level"] = "0";
+    }
+    if (save.pcMeta.find("pc_player_name") == save.pcMeta.end()) {
+        save.pcMeta["pc_player_name"] = "Player";
+    }
+    if (save.pcMeta.find("pc_player_total_time") == save.pcMeta.end()) {
+        save.pcMeta["pc_player_total_time"] = "0";
+    }
+    if (save.pcMeta.find("pc_player_crown_version") == save.pcMeta.end()) {
+        save.pcMeta["pc_player_crown_version"] = "0.0.0";
+    }
+    if (save.pcMeta.find("pc_difficulty") == save.pcMeta.end()) {
+        save.pcMeta["pc_difficulty"] = "1";
+    }
+    if (save.pcMeta.find("cfg_ui_anim") == save.pcMeta.end() &&
+        save.pcMeta.find("cfg_anim_level") != save.pcMeta.end()) {
+        save.pcMeta["cfg_ui_anim"] = save.pcMeta["cfg_anim_level"];
     }
 
-    // Core starter cards from reset_file in upstream load_file.gml
+    // Core starter cards from reset_file in upstream load_file.gml (4 cards at 0★, 0 shape, 0 skill)
     const char* kStarterCards[] = {"small_fire", "toast_bread", "xiao_long_bao", "flour_sack"};
     for (const char* cid : kStarterCards) {
         if (catalog.GetCards().empty() || catalog.FindCard(cid) != nullptr) {
@@ -1393,9 +1500,18 @@ void ProgressionSystem::EnsureStarterUnlocks(SaveData& save, const DataCatalog& 
         }
     }
 
-    // Normalize owned card bounds
+    // Normalize owned card bounds while preserving historical maxStar & maxShape across down-tuning.
     for (auto& oc : save.cards) {
         oc.star = std::clamp(oc.star, 0, kMaxCardStarLevel);
+        int metaMaxStar = 0;
+        if (auto it = save.pcMeta.find("pc_card_max_level:" + oc.id); it != save.pcMeta.end()) {
+            metaMaxStar = ParseIntSafe(it->second, 0);
+        }
+        const int matMaxStar = GetMapInt(save.materials, "unlocked_star:" + oc.id, 0);
+        const int effMaxStar = std::clamp(std::max({oc.star, metaMaxStar, matMaxStar}), 0, kMaxCardStarLevel);
+        save.materials["unlocked_star:" + oc.id] = effMaxStar;
+        save.pcMeta["pc_card_max_level:" + oc.id] = std::to_string(effMaxStar);
+
         int maxAllowedShape = kMaxCardShapeIndex;
         if (const CardDef* cd = catalog.FindCard(oc.id)) {
             maxAllowedShape = cd->shapes.empty() ? 0 : static_cast<int>(cd->shapes.size()) - 1;
@@ -1403,14 +1519,17 @@ void ProgressionSystem::EnsureStarterUnlocks(SaveData& save, const DataCatalog& 
         const int pendingUnlockedShape = GetMapInt(save.materials, "unlocked_shape:" + oc.id, 0);
         oc.maxShape = std::clamp(std::max({oc.maxShape, oc.shape, pendingUnlockedShape}), 0, maxAllowedShape);
         oc.shape = std::clamp(oc.shape, 0, oc.maxShape);
-        if (oc.gemId < 0 || oc.gemId > static_cast<int>(gems_.size())) oc.gemId = 0;
-        if (oc.attireId < 0 || oc.attireId > static_cast<int>(attires_.size())) oc.attireId = 0;
+        save.materials["unlocked_shape:" + oc.id] = oc.maxShape;
+        oc.skill = std::clamp(oc.skill, 0, 8);
+        if (oc.gemId < 0 || (!gems_.empty() && oc.gemId > static_cast<int>(gems_.size()))) oc.gemId = 0;
+        if (oc.attireId < 0 || (!attires_.empty() && oc.attireId > static_cast<int>(attires_.size()))) oc.attireId = 0;
     }
 
-    // Starter weapon (long_bao_gun)
+    // Starter weapon (long_bao_gun) — do not force-equip if player explicitly unequipped main_weapon (= 0).
     if (FindWeapon("long_bao_gun") != nullptr || weapons_.empty()) {
         save.settings["weapon:long_bao_gun"] = true;
-        if (save.equippedWeapon.empty()) {
+        if (save.equippedWeapon.empty() &&
+            save.materials.find("equip_slot:main_weapon") == save.materials.end()) {
             save.equippedWeapon = "long_bao_gun";
             if (const WeaponDef* w = FindWeapon("long_bao_gun")) {
                 save.materials["equip_slot:main_weapon"] = w->numericId;
@@ -1418,11 +1537,11 @@ void ProgressionSystem::EnsureStarterUnlocks(SaveData& save, const DataCatalog& 
         }
     }
 
-    // Starter deck slots
+    // Starter deck slots (always persist max_deck_slots = 5 on fresh save).
     const int curMaxSlots = GetMaxDeckSlots(save);
     const int minSlots = std::max(kDefaultMaxDeckSlots, static_cast<int>(save.activeDeck.size()));
-    if (curMaxSlots < minSlots) {
-        SetMaxDeckSlots(save, std::min(minSlots, kAbsoluteMaxDeckSlots));
+    if (save.materials.find("max_deck_slots") == save.materials.end() || curMaxSlots < minSlots) {
+        SetMaxDeckSlots(save, std::min(std::max(curMaxSlots, minSlots), kAbsoluteMaxDeckSlots));
     }
 
     // Populate starter active deck if empty
@@ -1434,23 +1553,21 @@ void ProgressionSystem::EnsureStarterUnlocks(SaveData& save, const DataCatalog& 
         }
     }
 
-    // Starter task chain heads
+    // Starter task chain heads from load_file.gml reset_file (5 starter tasks at Lv.1;
+    // chapter task heads unlock at Lv.20 / Lv.36 per obj_map_manager/Create_0.gml).
     const char* kStarterTasks[] = {
         "main_level_0",
         "card_upgrade_1",
         "flame_save_1",
         "perfect_challenge_1",
         "hardcore_challenge_1",
-        "undersea_level_0",
-        "ruins_level_0",
-        "camp_level_0",
-        "desert_level_0",
     };
     for (const char* tid : kStarterTasks) {
         if (tasks_.empty() || FindTask(tid) != nullptr) {
             save.settings["task_unlocked:" + std::string(tid)] = true;
         }
     }
+    SyncLevelGatedTaskHeads(save, tasks_);
 }
 
 void ProgressionSystem::UnlockAllShowcase(SaveData& save, const DataCatalog& catalog) const {
@@ -1561,15 +1678,21 @@ bool ProgressionSystem::UnlockCard(
     const int pendingShape = GetMapInt(save.materials, "unlocked_shape:" + cardId, 0);
     const int clampedStar = std::clamp(initialStar, 0, kMaxCardStarLevel);
     const int clampedMaxShape = std::clamp(std::max(initialMaxShape, pendingShape), 0, maxAllowedShape);
+    const int defaultSkill = std::clamp(save.maxSkillLevel, 0, 8);
 
     if (OwnedCardSave* existing = FindOwnedCardMutable(save, cardId)) {
         bool changed = false;
+        const int prevMaxStar = GetCardMaxStar(save, cardId);
         if (clampedStar > existing->star) {
             existing->star = clampedStar;
             changed = true;
         }
+        const int nextMaxStar = std::max({prevMaxStar, existing->star, clampedStar});
+        save.materials["unlocked_star:" + cardId] = nextMaxStar;
+        save.pcMeta["pc_card_max_level:" + cardId] = std::to_string(nextMaxStar);
         if (clampedMaxShape > existing->maxShape) {
             existing->maxShape = clampedMaxShape;
+            save.materials["unlocked_shape:" + cardId] = clampedMaxShape;
             changed = true;
         }
         return changed;
@@ -1580,8 +1703,105 @@ bool ProgressionSystem::UnlockCard(
     oc.star = clampedStar;
     oc.maxShape = clampedMaxShape;
     oc.shape = clampedMaxShape;
+    oc.skill = defaultSkill;
+    save.materials["unlocked_star:" + cardId] = clampedStar;
+    save.pcMeta["pc_card_max_level:" + cardId] = std::to_string(clampedStar);
+    save.materials["unlocked_shape:" + cardId] = clampedMaxShape;
+    save.materials["pc_card_skill:" + cardId] = defaultSkill;
     save.cards.push_back(std::move(oc));
     return true;
+}
+
+int ProgressionSystem::GetCardMaxStar(const SaveData& save, const std::string& cardId) const {
+    const OwnedCardSave* owned = FindOwnedCard(save, cardId);
+    if (!owned) return 0;
+    int metaMax = 0;
+    if (auto it = save.pcMeta.find("pc_card_max_level:" + cardId); it != save.pcMeta.end()) {
+        metaMax = ParseIntSafe(it->second, 0);
+    }
+    const int matMax = GetMapInt(save.materials, "unlocked_star:" + cardId, 0);
+    return std::clamp(std::max({owned->star, metaMax, matMax}), 0, kMaxCardStarLevel);
+}
+
+bool ProgressionSystem::SetCardStar(
+    SaveData& save,
+    const std::string& cardId,
+    int targetStar,
+    const DataCatalog& catalog
+) const {
+    if (cardId.empty() || targetStar < 0) return false;
+    if (!catalog.GetCards().empty() && catalog.FindCard(cardId) == nullptr) return false;
+    OwnedCardSave* owned = FindOwnedCardMutable(save, cardId);
+    if (!owned) return false;
+    const int maxUnlockedStar = GetSettingFlag(save, "showcase_sandbox")
+        ? kMaxCardStarLevel
+        : GetCardMaxStar(save, cardId);
+    if (targetStar > maxUnlockedStar) return false;
+    save.materials["unlocked_star:" + cardId] = maxUnlockedStar;
+    save.pcMeta["pc_card_max_level:" + cardId] = std::to_string(maxUnlockedStar);
+    owned->star = targetStar;
+    return true;
+}
+
+bool ProgressionSystem::SetCardShape(
+    SaveData& save,
+    const std::string& cardId,
+    int targetShape,
+    const DataCatalog& catalog
+) const {
+    if (cardId.empty() || targetShape < 0 || targetShape > kMaxCardShapeIndex) return false;
+    int maxAllowedShape = kMaxCardShapeIndex;
+    if (!catalog.GetCards().empty()) {
+        const CardDef* cd = catalog.FindCard(cardId);
+        if (!cd) return false;
+        maxAllowedShape = cd->shapes.empty() ? 0 : static_cast<int>(cd->shapes.size()) - 1;
+    } else if (auto it = cardMaxShapeByCatalog_.find(cardId); it != cardMaxShapeByCatalog_.end()) {
+        maxAllowedShape = it->second;
+    }
+    OwnedCardSave* owned = FindOwnedCardMutable(save, cardId);
+    if (!owned) return false;
+    const int maxUnlockedShape = GetSettingFlag(save, "showcase_sandbox")
+        ? maxAllowedShape
+        : std::min(maxAllowedShape, owned->maxShape);
+    if (targetShape > maxUnlockedShape) return false;
+    owned->shape = targetShape;
+    return true;
+}
+
+int ProgressionSystem::GetMaxCardStarAllowed(const SaveData& save) const {
+    if (GetSettingFlag(save, "showcase_sandbox")) return kMaxCardStarLevel;
+    auto matIt = save.materials.find("max_card_level");
+    if (matIt != save.materials.end()) {
+        return std::clamp(matIt->second, 0, kMaxCardStarLevel);
+    }
+    auto metaIt = save.pcMeta.find("pc_item_max_card_level");
+    if (metaIt != save.pcMeta.end() && !metaIt->second.empty()) {
+        const int cap = ParseIntSafe(metaIt->second, 0);
+        if (cap > 0) {
+            return std::clamp(cap, 1, kMaxCardStarLevel);
+        }
+    }
+    // Upstream obj_craft_confirm_btn/Mouse_4.gml:13 allows deterministic crafting 0..16
+    // when unlocked_items.max_card_level is at reset_file default 0 (gated by spices + clovers + gold).
+    return kMaxCardStarLevel;
+}
+
+int ProgressionSystem::GetMaxGemLevelAllowed(const SaveData& save) const {
+    if (GetSettingFlag(save, "showcase_sandbox")) return 15;
+    auto matIt = save.materials.find("max_gem_level");
+    if (matIt != save.materials.end()) {
+        return std::clamp(matIt->second, 0, 15);
+    }
+    auto metaIt = save.pcMeta.find("pc_item_max_gem_level");
+    if (metaIt != save.pcMeta.end() && !metaIt->second.empty()) {
+        const int cap = ParseIntSafe(metaIt->second, 0);
+        if (cap > 0) {
+            return std::clamp(cap, 1, 15);
+        }
+    }
+    // Upstream obj_craft_confirm_btn/Mouse_4.gml:84 allows deterministic gem crafting up to
+    // gem->maxLevel (10 or 15) when unlocked_items.max_gem_level is at reset_file default 0.
+    return 15;
 }
 
 int ProgressionSystem::GetUpgradeCardGoldCost(int targetStar) const {
@@ -1598,9 +1818,12 @@ bool ProgressionSystem::CanUpgradeCardStar(
     if (cardId == "magic_chicken") return false;
     if (!catalog.GetCards().empty() && catalog.FindCard(cardId) == nullptr) return false;
     const OwnedCardSave* owned = FindOwnedCard(save, cardId);
-    if (!owned || owned->star >= kMaxCardStarLevel) return false;
+    if (!owned) return false;
+    const int curMaxStar = GetCardMaxStar(save, cardId);
+    const int maxStarAllowed = GetMaxCardStarAllowed(save);
+    if (curMaxStar >= kMaxCardStarLevel || curMaxStar >= maxStarAllowed) return false;
 
-    const CardCraftRule* rule = GetCardUpgradeRule(owned->star + 1);
+    const CardCraftRule* rule = GetCardUpgradeRule(curMaxStar + 1);
     if (!rule) return false;
     if (save.gold < rule->goldAmount) return false;
 
@@ -1648,7 +1871,8 @@ bool ProgressionSystem::UpgradeCardStar(
 
     OwnedCardSave* owned = FindOwnedCardMutable(save, cardId);
     if (!owned) return false;
-    const CardCraftRule* rule = GetCardUpgradeRule(owned->star + 1);
+    const int curMaxStar = GetCardMaxStar(save, cardId);
+    const CardCraftRule* rule = GetCardUpgradeRule(curMaxStar + 1);
     if (!rule) return false;
 
     // Deduct spices (supporting higher-tier substitution like upstream obj_craft_confirm_btn)
@@ -1694,7 +1918,10 @@ bool ProgressionSystem::UpgradeCardStar(
     }
 
     save.gold -= rule->goldAmount;
-    owned->star = std::min(kMaxCardStarLevel, owned->star + 1);
+    const int nextStar = std::min(kMaxCardStarLevel, curMaxStar + 1);
+    owned->star = nextStar;
+    save.materials["unlocked_star:" + cardId] = nextStar;
+    save.pcMeta["pc_card_max_level:" + cardId] = std::to_string(nextStar);
     return true;
 }
 
@@ -1836,14 +2063,22 @@ bool ProgressionSystem::Attempt4399CardStarCraft(
     res.goldSpent = totalGold;
     res.insuranceFee = insuranceFee;
 
+    const int prevMaxStar = GetCardMaxStar(save, cardId);
     if (success) {
         owned->star = std::min(kMaxCardStarLevel, owned->star + 1);
+        const int nextMax = std::max(prevMaxStar, owned->star);
+        save.materials["unlocked_star:" + cardId] = nextMax;
+        save.pcMeta["pc_card_max_level:" + cardId] = std::to_string(nextMax);
     } else if (targetStar >= 6) {
         if (insuranceActive) {
             res.starProtected = true;
         } else if (owned->star > 0) {
             owned->star -= 1;
             res.starDropped = true;
+            if (res.previousStar >= prevMaxStar) {
+                save.materials["unlocked_star:" + cardId] = owned->star;
+                save.pcMeta["pc_card_max_level:" + cardId] = std::to_string(owned->star);
+            }
         }
     }
     res.newStar = owned->star;
@@ -1938,6 +2173,9 @@ bool ProgressionSystem::UnlockGem(SaveData& save, const std::string& gemId, int 
     save.settings["gem:" + gemId] = true;
     const int clampedLv = std::clamp(initialLevel, 0, g->maxLevel);
     const int curLv = GetMapInt(save.materials, "gem_lv:" + gemId, 0);
+    const int curMaxLv = GetMapInt(save.materials, "gem_max_lv:" + gemId, curLv);
+    const int nextMaxLv = std::clamp(std::max({curMaxLv, curLv, clampedLv}), 0, g->maxLevel);
+    save.materials["gem_max_lv:" + gemId] = nextMaxLv;
     if (!wasUnlocked || clampedLv > curLv) {
         save.materials["gem_lv:" + gemId] = std::max(curLv, clampedLv);
         return true;
@@ -1956,6 +2194,27 @@ int ProgressionSystem::GetGemLevel(const SaveData& save, const std::string& gemI
     const GemDef* g = FindGem(gemId);
     const int maxLv = g ? g->maxLevel : 15;
     return std::clamp(GetMapInt(save.materials, "gem_lv:" + gemId, 0), 0, maxLv);
+}
+
+int ProgressionSystem::GetGemMaxLevel(const SaveData& save, const std::string& gemId) const {
+    if (!IsGemUnlocked(save, gemId)) return 0;
+    const GemDef* g = FindGem(gemId);
+    const int maxLv = g ? g->maxLevel : 15;
+    const int curLv = GetGemLevel(save, gemId);
+    const int storedMax = GetMapInt(save.materials, "gem_max_lv:" + gemId, curLv);
+    return std::clamp(std::max(curLv, storedMax), 0, maxLv);
+}
+
+bool ProgressionSystem::SetGemLevel(SaveData& save, const std::string& gemId, int targetLevel) const {
+    const GemDef* g = FindGem(gemId);
+    if (!g || !IsGemUnlocked(save, gemId) || targetLevel < 0) return false;
+    const int maxUnlockedLv = GetSettingFlag(save, "showcase_sandbox")
+        ? g->maxLevel
+        : GetGemMaxLevel(save, gemId);
+    if (targetLevel > maxUnlockedLv) return false;
+    save.materials["gem_max_lv:" + gemId] = maxUnlockedLv;
+    save.materials["gem_lv:" + gemId] = targetLevel;
+    return true;
 }
 
 void ProgressionSystem::AddGemStock(SaveData& save, const std::string& gemId, int level, int count) const {
@@ -1983,7 +2242,7 @@ bool ProgressionSystem::CraftGem(SaveData& save, const std::string& gemOrMateria
     const GemDef* gem = FindGem(gemOrMaterialId);
     if (!gem) return false;
 
-    const int curLv = GetGemLevel(save, gemOrMaterialId);
+    const int curLv = GetGemMaxLevel(save, gemOrMaterialId);
     if (IsGemUnlocked(save, gemOrMaterialId) && curLv >= gem->maxLevel) {
         return false;
     }
@@ -2001,6 +2260,7 @@ bool ProgressionSystem::CraftGem(SaveData& save, const std::string& gemOrMateria
         const int nextLv = IsGemUnlocked(save, gemOrMaterialId) ? std::min(gem->maxLevel, curLv + 1) : 1;
         save.settings["gem:" + gemOrMaterialId] = true;
         save.materials["gem_lv:" + gemOrMaterialId] = std::max(curLv, nextLv);
+        save.materials["gem_max_lv:" + gemOrMaterialId] = std::max(curLv, nextLv);
         AddGemStock(save, gemOrMaterialId, nextLv, 1);
         return true;
     }
@@ -2013,6 +2273,7 @@ bool ProgressionSystem::CraftGem(SaveData& save, const std::string& gemOrMateria
             const int nextLv = IsGemUnlocked(save, gemOrMaterialId) ? std::min(gem->maxLevel, curLv + 1) : 1;
             save.settings["gem:" + gemOrMaterialId] = true;
             save.materials["gem_lv:" + gemOrMaterialId] = std::max(curLv, nextLv);
+            save.materials["gem_max_lv:" + gemOrMaterialId] = std::max(curLv, nextLv);
             return true;
         }
     }
@@ -2029,7 +2290,9 @@ bool ProgressionSystem::CraftGem(SaveData& save, const std::string& gemId, int s
         AddGemStock(save, gemId, sourceLevel, -3);
         AddGemStock(save, gemId, sourceLevel + 1, 1);
         save.settings["gem:" + gemId] = true;
+        const int nextMax = std::max(GetGemMaxLevel(save, gemId), sourceLevel + 1);
         save.materials["gem_lv:" + gemId] = std::max(GetGemLevel(save, gemId), sourceLevel + 1);
+        save.materials["gem_max_lv:" + gemId] = nextMax;
         return true;
     }
 
@@ -2037,21 +2300,48 @@ bool ProgressionSystem::CraftGem(SaveData& save, const std::string& gemId, int s
         AddMaterial(save, gemId, -3);
         AddGemStock(save, gemId, sourceLevel + 1, 1);
         save.settings["gem:" + gemId] = true;
+        const int nextMax = std::max(GetGemMaxLevel(save, gemId), sourceLevel + 1);
         save.materials["gem_lv:" + gemId] = std::max(GetGemLevel(save, gemId), sourceLevel + 1);
+        save.materials["gem_max_lv:" + gemId] = nextMax;
         return true;
     }
     return false;
 }
 
-bool ProgressionSystem::UpgradeGem(SaveData& save, const std::string& gemId, bool requireCrystals) const {
+bool ProgressionSystem::CanUpgradeGem(const SaveData& save, const std::string& gemId, bool requireCrystals) const {
     const GemDef* gem = FindGem(gemId);
     if (!gem || !IsGemUnlocked(save, gemId)) return false;
 
-    const int curLv = GetGemLevel(save, gemId);
-    if (curLv >= gem->maxLevel) return false;
+    const int curLv = GetGemMaxLevel(save, gemId);
+    const int maxLvAllowed = std::min(gem->maxLevel, GetMaxGemLevelAllowed(save));
+    if (curLv >= maxLvAllowed) return false;
 
     const GemCraftRule* rule = GetGemUpgradeRule(curLv + 1);
     if (!rule || save.gold < rule->goldAmount) return false;
+
+    if (requireCrystals) {
+        const char* kCrystalOrder[] = {"less_crystal", "middle_crystal", "advanced_crystal"};
+        int startIdx = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (rule->crystalRequire == kCrystalOrder[i]) {
+                startIdx = i;
+                break;
+            }
+        }
+        int avail = 0;
+        for (int i = startIdx; i < 3; ++i) {
+            avail += GetMaterialCount(save, kCrystalOrder[i]);
+        }
+        if (avail < rule->crystalAmount) return false;
+    }
+    return true;
+}
+
+bool ProgressionSystem::UpgradeGem(SaveData& save, const std::string& gemId, bool requireCrystals) const {
+    if (!CanUpgradeGem(save, gemId, requireCrystals)) return false;
+    const int curLv = GetGemMaxLevel(save, gemId);
+    const GemCraftRule* rule = GetGemUpgradeRule(curLv + 1);
+    if (!rule) return false;
 
     const char* kCrystalOrder[] = {"less_crystal", "middle_crystal", "advanced_crystal"};
     int startIdx = 0;
@@ -2060,14 +2350,6 @@ bool ProgressionSystem::UpgradeGem(SaveData& save, const std::string& gemId, boo
             startIdx = i;
             break;
         }
-    }
-
-    int avail = 0;
-    for (int i = startIdx; i < 3; ++i) {
-        avail += GetMaterialCount(save, kCrystalOrder[i]);
-    }
-    if (requireCrystals && avail < rule->crystalAmount) {
-        return false;
     }
 
     int remaining = rule->crystalAmount;
@@ -2083,6 +2365,7 @@ bool ProgressionSystem::UpgradeGem(SaveData& save, const std::string& gemId, boo
     save.gold -= rule->goldAmount;
     save.settings["gem:" + gemId] = true;
     save.materials["gem_lv:" + gemId] = curLv + 1;
+    save.materials["gem_max_lv:" + gemId] = curLv + 1;
     return true;
 }
 
@@ -2175,9 +2458,17 @@ bool ProgressionSystem::IsWeaponUnlocked(const SaveData& save, const std::string
 }
 
 bool ProgressionSystem::EquipWeapon(SaveData& save, const std::string& weaponId) const {
-    if (weaponId.empty() || weaponId == "none") {
+    if (weaponId.empty() || weaponId == "none" || weaponId == "none:main_weapon") {
         save.equippedWeapon.clear();
         save.materials["equip_slot:main_weapon"] = 0;
+        return true;
+    }
+    if (weaponId == "none:secondary_weapon") {
+        save.materials["equip_slot:secondary_weapon"] = 0;
+        return true;
+    }
+    if (weaponId == "none:super_weapon") {
+        save.materials["equip_slot:super_weapon"] = 0;
         return true;
     }
     const WeaponDef* w = FindWeapon(weaponId);
@@ -2191,9 +2482,14 @@ bool ProgressionSystem::EquipWeapon(SaveData& save, const std::string& weaponId)
 }
 
 std::string ProgressionSystem::GetEquippedWeaponInSlot(const SaveData& save, const std::string& slot) const {
-    const int numId = GetMapInt(save.materials, "equip_slot:" + slot, 0);
-    if (const WeaponDef* w = FindWeaponByNumericId(numId)) {
-        return w->id;
+    const std::string slotKey = "equip_slot:" + slot;
+    auto slotIt = save.materials.find(slotKey);
+    if (slotIt != save.materials.end()) {
+        if (slotIt->second <= 0) return "";
+        if (const WeaponDef* w = FindWeaponByNumericId(slotIt->second)) {
+            if (w->slot == slot) return w->id;
+        }
+        return "";
     }
     if (!save.equippedWeapon.empty()) {
         if (const WeaponDef* eq = FindWeapon(save.equippedWeapon)) {
@@ -2327,8 +2623,21 @@ std::string ProgressionSystem::GetEquippedPlayerAttire(const SaveData& save) con
 }
 
 // ============================================================================
-// 6. Cookbooks (30 recipes across 3 tiers, up to 3 equipped per tier)
+// 6. Cookbooks (30 recipes across 3 tiers, up to 2 fragment-unlocked slots per tier)
 // ============================================================================
+
+int ProgressionSystem::GetUnlockedCookbookSlots(const SaveData& save, int rank) const {
+    if (rank < 0 || rank > 2) return 0;
+    if (GetSettingFlag(save, "showcase_sandbox")) {
+        return kMaxCookbooksPerTier;
+    }
+    static const char* const kFragIds[3] = {
+        "copper_cookbook_fragment",
+        "silver_cookbook_fragment",
+        "gold_cookbook_fragment",
+    };
+    return std::clamp(GetMaterialCount(save, kFragIds[rank]), 0, kMaxCookbooksPerTier);
+}
 
 bool ProgressionSystem::IsCookbookEquipped(const SaveData& save, const std::string& cookbookId) const {
     const CookbookDef* def = FindCookbook(cookbookId);
@@ -2364,6 +2673,13 @@ bool ProgressionSystem::UnequipCookbook(SaveData& save, const std::string& cookb
 bool ProgressionSystem::ToggleCookbook(SaveData& save, const std::string& cookbookId) const {
     if (IsCookbookEquipped(save, cookbookId)) {
         return UnequipCookbook(save, cookbookId);
+    }
+    const CookbookDef* def = FindCookbook(cookbookId);
+    if (!def) return false;
+    const int unlockedSlots = GetUnlockedCookbookSlots(save, def->rank);
+    const auto& tierList = save.equippedCookbook[static_cast<size_t>(def->rank)];
+    if (static_cast<int>(tierList.size()) >= unlockedSlots) {
+        return false;
     }
     return EquipCookbook(save, cookbookId);
 }
@@ -2459,59 +2775,12 @@ void ProgressionSystem::ApplyBonusesToBattleWorld(
     const DataCatalog& catalog,
     const SaveData& save
 ) const {
+    // Upstream applies only equipped cookbook modifiers (and grape_wine on goblet_lamp)
+    // to CardDefs; 3x3 guard_gem/strength_gem field auras are applied around the deployed
+    // protagonist by BattlePlayerSystem::ApplyFieldBuffs.
     const CookbookBonuses cb = ComputeCookbookBonuses(save);
-
-    // Secondary weapon gem global aura (guard_gem / strength_gem)
-    float globalHpAdd = 0.0f;
-    float globalAtkMul = 1.0f;
-    const std::string secGemId = GetEquippedWeaponGem(save, "secondary_weapon");
-    if (const GemDef* secGem = FindGem(secGemId)) {
-        const int lv = GetGemLevel(save, secGemId);
-        if (secGem->id == "guard_gem" && !secGem->maxHpIncrease.empty()) {
-            const size_t idx = static_cast<size_t>(std::clamp(lv, 0, static_cast<int>(secGem->maxHpIncrease.size()) - 1));
-            globalHpAdd += secGem->maxHpIncrease[idx];
-        } else if (secGem->id == "strength_gem" && !secGem->atkRatio.empty()) {
-            const size_t idx = static_cast<size_t>(std::clamp(lv, 0, static_cast<int>(secGem->atkRatio.size()) - 1));
-            globalAtkMul *= (1.0f + secGem->atkRatio[idx]);
-        }
-    }
-
     for (const auto& baseDef : catalog.GetCards()) {
         CardDef modified = cb.ApplyToCardDef(baseDef);
-
-        float cardGemAtkMul = globalAtkMul;
-        float cardGemHpAdd = globalHpAdd;
-        float cardGemCooldownMul = 1.0f;
-        float cardGemCycleMul = 1.0f;
-
-        if (const OwnedCardSave* owned = FindOwnedCard(save, baseDef.id); owned && owned->gemId > 0) {
-            if (const GemDef* gem = FindGemByNumericId(owned->gemId)) {
-                const int lv = GetGemLevel(save, gem->id);
-                const float tierRatio = static_cast<float>(lv + 1) / static_cast<float>(std::max(1, gem->maxLevel + 1));
-                if (gem->id == "attack_gem" || gem->id == "power_gem" || gem->id == "strength_gem" ||
-                    gem->id == "laser_gem" || gem->id == "bomb_gem" || gem->id == "bleed_gem") {
-                    cardGemAtkMul *= (1.05f + 0.25f * tierRatio);
-                } else if (gem->id == "health_gem" || gem->id == "guard_gem" || gem->id == "holy_gem") {
-                    cardGemHpAdd += (25.0f + 125.0f * tierRatio);
-                } else if (gem->id == "gale_gem" || gem->id == "flame_recover_gem" || gem->id == "produce_gem") {
-                    cardGemCycleMul *= (0.95f - 0.15f * tierRatio);
-                } else {
-                    cardGemCooldownMul *= (0.95f - 0.12f * tierRatio);
-                }
-            }
-        }
-
-        if (cardGemAtkMul != 1.0f || cardGemHpAdd != 0.0f || cardGemCooldownMul != 1.0f || cardGemCycleMul != 1.0f) {
-            for (auto& shape : modified.shapes) {
-                for (size_t s = 0; s < static_cast<size_t>(kMaxCardStars); ++s) {
-                    shape.hp[s] = std::max(1.0f, shape.hp[s] + cardGemHpAdd);
-                    shape.atk[s] = std::max(0.0f, shape.atk[s] * cardGemAtkMul);
-                    shape.cooldown[s] = std::max(30, static_cast<int>(std::lround(static_cast<float>(shape.cooldown[s]) * cardGemCooldownMul)));
-                    shape.cycle[s] = std::max(6, static_cast<int>(std::lround(static_cast<float>(shape.cycle[s]) * cardGemCycleMul)));
-                }
-            }
-        }
-
         world.RegisterCardDef(std::move(modified));
     }
 }
@@ -2559,9 +2828,9 @@ bool ProgressionSystem::IsShopItemSoldOut(const SaveData& save, const std::strin
     }
     if (good->type == "camp") {
         if (const OwnedCardSave* oc = FindOwnedCard(save, good->unlockItemId)) {
-            if (oc->maxShape >= good->targetShape) return true;
+            return oc->maxShape >= good->targetShape;
         }
-        return GetMapInt(save.materials, "unlocked_shape:" + good->unlockItemId, 0) >= good->targetShape;
+        return false;
     }
     return false;
 }
@@ -2571,16 +2840,35 @@ bool ProgressionSystem::CanBuyShopItem(const SaveData& save, const std::string& 
     if (!good || IsShopItemSoldOut(save, goodId)) return false;
 
     if (good->type == "item") {
-        const int slots = GetMaxDeckSlots(save);
-        if (good->unlockItemId == "card_slot_19" && slots < 18) return false;
-        if (good->unlockItemId == "card_slot_20" && slots < 19) return false;
-        if (good->unlockItemId == "card_slot_21" && slots < 20) return false;
+        ShovelLevel targetShovel = ShovelLevel::Normal;
+        if (ShovelTargetFromUnlockItemId(good->unlockItemId, targetShovel)) {
+            if (static_cast<int>(GetShovelLevel(save)) + 1 != static_cast<int>(targetShovel)) {
+                return false;
+            }
+        } else {
+            const int slots = GetMaxDeckSlots(save);
+            if (good->unlockItemId == "card_slot" && slots >= 18) return false;
+            if (good->unlockItemId == "card_slot_19" && slots < 18) return false;
+            if (good->unlockItemId == "card_slot_20" && slots < 19) return false;
+            if (good->unlockItemId == "card_slot_21" && slots < 20) return false;
+        }
     }
 
     if (good->IsCampShopItem()) {
+        // v3.2.0 obj_camp_shop_buy_btn/Mouse_4.gml: base card must be unlocked, and
+        // historical maxShape (NOT current down-tuned shape!) must equal targetShape - 1.
+        const OwnedCardSave* oc = FindOwnedCard(save, good->unlockItemId);
+        if (!oc) return false;
+        if (good->targetShape > 0 && oc->maxShape != good->targetShape - 1) {
+            return false;
+        }
         const std::string coinKey = good->coinType.empty() ? "less_camp_coin" : good->coinType;
         const int matCoin = GetMaterialCount(save, coinKey);
-        return matCoin >= good->cost || save.campCurrency >= good->cost;
+        if (matCoin >= good->cost) return true;
+        const bool hasExplicitCoinMaterials =
+            save.materials.find("less_camp_coin") != save.materials.end() ||
+            save.materials.find("camp_coin") != save.materials.end();
+        return !hasExplicitCoinMaterials && save.campCurrency >= good->cost;
     }
     return save.gold >= good->cost;
 }
@@ -2606,11 +2894,17 @@ bool ProgressionSystem::BuyShopItem(SaveData& save, const std::string& goodId) c
     // Grant unlock
     if (good->type == "card") {
         const int pendingShape = GetMapInt(save.materials, "unlocked_shape:" + good->unlockItemId, 0);
+        const int initSkill = std::clamp(save.maxSkillLevel, 0, 8);
         OwnedCardSave oc{};
         oc.id = good->unlockItemId;
         oc.star = 0;
         oc.maxShape = pendingShape;
         oc.shape = pendingShape;
+        oc.skill = initSkill;
+        save.materials["unlocked_star:" + oc.id] = 0;
+        save.pcMeta["pc_card_max_level:" + oc.id] = "0";
+        save.materials["unlocked_shape:" + oc.id] = pendingShape;
+        save.materials["pc_card_skill:" + oc.id] = initSkill;
         save.cards.push_back(std::move(oc));
         return true;
     }
@@ -2652,15 +2946,9 @@ bool ProgressionSystem::BuyShopItem(SaveData& save, const std::string& goodId) c
         save.materials["unlocked_shape:" + good->unlockItemId] = std::max(
             GetMapInt(save.materials, "unlocked_shape:" + good->unlockItemId, 0), tShape);
         if (OwnedCardSave* existing = FindOwnedCardMutable(save, good->unlockItemId)) {
+            // Preserve current star & maxStar; only promote shape & maxShape (v3.2.0 fix).
             existing->maxShape = std::max(existing->maxShape, tShape);
-            existing->shape = existing->maxShape;
-        } else {
-            OwnedCardSave newCard{};
-            newCard.id = good->unlockItemId;
-            newCard.star = 0;
-            newCard.maxShape = tShape;
-            newCard.shape = tShape;
-            save.cards.push_back(std::move(newCard));
+            existing->shape = tShape;
         }
         return true;
     }
@@ -2686,18 +2974,26 @@ void ProgressionSystem::MarkTaskViewed(SaveData& save, const std::string& taskId
 
 bool ProgressionSystem::IsTaskUnlocked(const SaveData& save, const std::string& taskId) const {
     if (FindTask(taskId) == nullptr) return false;
-    if (GetSettingFlag(save, "task_unlocked:" + taskId) || IsTaskClaimed(save, taskId)) {
+    if (GetSettingFlag(save, "task_unlocked:" + taskId) ||
+        GetSettingFlag(save, "task_completed:" + taskId) ||
+        IsTaskClaimed(save, taskId)) {
         return true;
     }
     if (taskId == "main_level_0" || taskId == "card_upgrade_1" ||
         taskId == "flame_save_1" || taskId == "perfect_challenge_1" ||
-        taskId == "hardcore_challenge_1" || taskId == "undersea_level_0" ||
-        taskId == "ruins_level_0" || taskId == "camp_level_0" ||
-        taskId == "desert_level_0") {
+        taskId == "hardcore_challenge_1") {
+        return true;
+    }
+    if ((taskId == "undersea_level_0" || taskId == "camp_level_0" || taskId == "desert_level_0") &&
+        save.playerLevel >= 20) {
+        return true;
+    }
+    if (taskId == "ruins_level_0" && save.playerLevel >= 36) {
         return true;
     }
     for (const auto& t : tasks_) {
-        if (t.taskUnlock == taskId && IsTaskClaimed(save, t.id)) {
+        if (t.taskUnlock == taskId &&
+            (IsTaskClaimed(save, t.id) || GetSettingFlag(save, "task_completed:" + t.id))) {
             return true;
         }
     }
@@ -2714,27 +3010,113 @@ void ProgressionSystem::RecordBattleChallengeStats(
     bool usedWeaponsOrGems
 ) const {
     if (levelId.empty()) return;
+    const int safeFlame = std::max(0, flameLeft);
+    const int safeCat = std::max(0, catLoss);
+    const int safeCard = std::max(0, cardLoss);
+    const int safeTime = std::max(1, clearTimeSec);
+
     save.materials["stats_recorded:" + levelId] = 1;
     save.materials["best_flame:" + levelId] = std::max(
-        GetMapInt(save.materials, "best_flame:" + levelId, 0), std::max(0, flameLeft));
+        GetMapInt(save.materials, "best_flame:" + levelId, 0), safeFlame);
 
     const int prevCat = GetMapInt(save.materials, "min_cat_loss:" + levelId, -1);
     save.materials["min_cat_loss:" + levelId] = (prevCat < 0)
-        ? std::max(0, catLoss)
-        : std::min(prevCat, std::max(0, catLoss));
+        ? safeCat
+        : std::min(prevCat, safeCat);
 
     const int prevCard = GetMapInt(save.materials, "min_card_loss:" + levelId, -1);
     save.materials["min_card_loss:" + levelId] = (prevCard < 0)
-        ? std::max(0, cardLoss)
-        : std::min(prevCard, std::max(0, cardLoss));
+        ? safeCard
+        : std::min(prevCard, safeCard);
 
     const int prevTime = GetMapInt(save.materials, "min_clear_time:" + levelId, -1);
     save.materials["min_clear_time:" + levelId] = (prevTime < 0)
-        ? std::max(1, clearTimeSec)
-        : std::min(prevTime, std::max(1, clearTimeSec));
+        ? safeTime
+        : std::min(prevTime, safeTime);
 
-    if (!usedWeaponsOrGems) {
+    const bool noWeaponsEquippedNow = GetEquippedWeaponInSlot(save, "main_weapon").empty() &&
+        GetEquippedWeaponInSlot(save, "secondary_weapon").empty() &&
+        GetEquippedWeaponInSlot(save, "super_weapon").empty();
+    if (!usedWeaponsOrGems || noWeaponsEquippedNow) {
         save.settings["no_weapon_clear:" + levelId] = true;
+    }
+
+    // Upstream obj_task_manager/Create_0.gml: evaluate unlocked single-battle tasks right at
+    // victory settlement and immediately mark completed + unlock the next task in the chain!
+    const int nextClearsOnLevel = GetMapInt(save.clearedLevels, levelId, 0) + 1;
+    for (const auto& task : tasks_) {
+        if (IsTaskClaimed(save, task.id) || GetSettingFlag(save, "task_completed:" + task.id)) {
+            continue;
+        }
+        if (!IsTaskUnlocked(save, task.id)) continue;
+
+        bool hasNonZeroReward = false;
+        for (const auto& rw : task.rewards) {
+            if (rw.amount > 0) {
+                hasNonZeroReward = true;
+                break;
+            }
+        }
+        if (!hasNonZeroReward && !task.rewards.empty()) continue;
+
+        bool targetsThisLevel = false;
+        bool allMet = !task.requirements.empty();
+        for (const auto& req : task.requirements) {
+            if (req.type == "level_complete") {
+                if (req.targetLevel == levelId) {
+                    targetsThisLevel = true;
+                    if (nextClearsOnLevel < req.require) allMet = false;
+                } else {
+                    if (GetMapInt(save.clearedLevels, req.targetLevel, 0) < req.require) allMet = false;
+                }
+            } else if (req.type == "flame_left") {
+                if (safeFlame < req.require) allMet = false;
+            } else if (req.type == "cat_loss") {
+                if (safeCat > req.require) allMet = false;
+            } else if (req.type == "card_loss") {
+                if (safeCard > req.require) allMet = false;
+            } else if (req.type == "time_limit") {
+                if (req.require <= 0 || safeTime > req.require) allMet = false;
+            } else if (req.type == "weapon_limit") {
+                if (usedWeaponsOrGems && !noWeaponsEquippedNow) allMet = false;
+            } else if (req.type == "slot_limit") {
+                if (!save.activeDeck.empty() && static_cast<int>(save.activeDeck.size()) > req.require) {
+                    allMet = false;
+                }
+            } else if (req.type == "card_type_limit") {
+                for (const auto& cid : save.activeDeck) {
+                    if (MatchesProhibitedCardType(cid, req.limitCardType)) {
+                        allMet = false;
+                        break;
+                    }
+                }
+            } else if (req.type == "card_progress_limit") {
+                for (const auto& cid : save.activeDeck) {
+                    if (const OwnedCardSave* oc = FindOwnedCard(save, cid)) {
+                        if (oc->star > req.cardLevelLimit || oc->shape > req.cardShapeLimit ||
+                            oc->skill > req.cardSkillLimit) {
+                            allMet = false;
+                            break;
+                        }
+                    }
+                }
+            } else if (req.type == "card_upgrade") {
+                int count = 0;
+                for (const auto& oc : save.cards) {
+                    if (GetCardMaxStar(save, oc.id) >= req.targetCardLevel) ++count;
+                }
+                if (count < req.require) allMet = false;
+            }
+            if (!allMet) break;
+        }
+
+        if (targetsThisLevel && allMet) {
+            save.settings["task_unlocked:" + task.id] = true;
+            save.settings["task_completed:" + task.id] = true;
+            if (!task.taskUnlock.empty() && task.taskUnlock != "none") {
+                save.settings["task_unlocked:" + task.taskUnlock] = true;
+            }
+        }
     }
 }
 
@@ -2759,8 +3141,34 @@ std::vector<std::pair<int, int>> ProgressionSystem::GetTaskRequirementProgress(
     const bool hasStats = !primaryTargetLevel.empty() &&
         GetMapInt(save.materials, "stats_recorded:" + primaryTargetLevel, 0) > 0;
 
+    const bool alreadyCompleted =
+        GetSettingFlag(save, "task_completed:" + taskId) || IsTaskClaimed(save, taskId);
+
     result.reserve(task->requirements.size());
+    // Upstream objects/obj_task_manager/Create_0.gml:154-168: single_game challenge tasks
+    // reset all sub-progress to 0 unless every sub-requirement was satisfied in one battle
+    // settlement (RecordBattleChallengeStats -> task_completed:<id>), preventing cross-battle
+    // Town unequip / deck-swap cheese.
+    if (!alreadyCompleted && task->singleGame) {
+        for (const auto& req : task->requirements) {
+            if (req.type == "cat_loss") {
+                result.emplace_back(0, 1);
+            } else {
+                result.emplace_back(0, req.require);
+            }
+        }
+        return result;
+    }
+
     for (const auto& req : task->requirements) {
+        if (alreadyCompleted) {
+            if (req.type == "cat_loss") {
+                result.emplace_back(1, 1);
+            } else {
+                result.emplace_back(req.require, req.require);
+            }
+            continue;
+        }
         int cur = 0;
         const int target = req.require;
 
@@ -2770,7 +3178,7 @@ std::vector<std::pair<int, int>> ProgressionSystem::GetTaskRequirementProgress(
             if (req.targetCardLevel <= kMaxCardStarLevel) {
                 int count = 0;
                 for (const auto& oc : save.cards) {
-                    if (oc.star >= req.targetCardLevel) ++count;
+                    if (GetCardMaxStar(save, oc.id) >= req.targetCardLevel) ++count;
                 }
                 cur = std::min(target, count);
             }
@@ -2802,7 +3210,7 @@ std::vector<std::pair<int, int>> ProgressionSystem::GetTaskRequirementProgress(
                 cur = (!hasStats || minTime <= req.require) ? req.require : 0;
             }
         } else if (req.type == "weapon_limit") {
-            const bool noWeaponNow = save.equippedWeapon.empty() &&
+            const bool noWeaponNow = GetEquippedWeaponInSlot(save, "main_weapon").empty() &&
                 GetEquippedWeaponInSlot(save, "secondary_weapon").empty() &&
                 GetEquippedWeaponInSlot(save, "super_weapon").empty();
             const bool recordedNoWeapon = GetSettingFlag(save, "no_weapon_clear:" + primaryTargetLevel);
@@ -2880,9 +3288,13 @@ bool ProgressionSystem::EvaluateAndClaimTask(SaveData& save, const std::string& 
             explicitExp += rw.amount;
         }
     }
-    AddPlayerExp(save, explicitExp > 0 ? explicitExp : 60);
+    if (explicitExp > 0) {
+        AddPlayerExp(save, explicitExp);
+        SyncLevelGatedTaskHeads(save, tasks_);
+    }
 
     save.settings["task_unlocked:" + taskId] = true;
+    save.settings["task_completed:" + taskId] = true;
     save.settings["task_claimed:" + taskId] = true;
     if (!task->taskUnlock.empty() && task->taskUnlock != "none") {
         save.settings["task_unlocked:" + task->taskUnlock] = true;
@@ -2948,27 +3360,23 @@ bool ProgressionSystem::AddPlayerExp(SaveData& save, int expDelta) {
 
 bool ProgressionSystem::IsMapUnlocked(const SaveData& save, const std::string& mapId) const {
     if (GetSettingFlag(save, "showcase_sandbox")) return true;
+    // Matches obj_world_map_menu/Create_0.gml & obj_camp_port_menu/Create_0.gml 1:1.
     if (mapId == "delicious_island") return true;
     if (mapId == "tower_cake") {
-        return save.playerLevel >= 5 || GetMapInt(save.clearedLevels, "temple", 0) > 0;
+        return save.playerLevel >= 8 || GetMapInt(save.clearedLevels, "temple", 0) > 0;
+    }
+    if (mapId == "undersea_vortex" || mapId == "explore_camp" ||
+        mapId == "desert_trip" || mapId == "thunder_snowy") {
+        return save.playerLevel >= 20;
     }
     if (mapId == "volcanic_island") {
-        return save.playerLevel >= 15 || GetMapInt(save.clearedLevels, "abyss", 0) > 0;
-    }
-    if (mapId == "undersea_vortex") {
-        return save.playerLevel >= 20 || GetMapInt(save.clearedLevels, "cheese_castle", 0) > 0;
-    }
-    if (mapId == "explore_camp") {
-        return save.playerLevel >= 20 || GetMapInt(save.clearedLevels, "temple", 0) > 0;
-    }
-    if (mapId == "floating_island") {
-        return save.playerLevel >= 25 || GetMapInt(save.clearedLevels, "snowcap_volcano", 0) > 0;
+        return save.playerLevel >= 21 || GetMapInt(save.clearedLevels, "abyss", 0) > 0;
     }
     if (mapId == "volcanic_ruins") {
-        return save.playerLevel >= 30 || GetMapInt(save.clearedLevels, "snowcap_volcano", 0) > 0;
+        return save.playerLevel >= 36;
     }
-    if (mapId == "desert_trip") {
-        return save.playerLevel >= 20 || GetMapInt(save.clearedLevels, "chiffon_camp_daytime", 0) > 0;
+    if (mapId == "floating_island") {
+        return save.playerLevel >= 41 || GetMapInt(save.clearedLevels, "snowcap_volcano", 0) > 0;
     }
     return true;
 }
@@ -3076,6 +3484,16 @@ LevelVictorySummary ProgressionSystem::ApplyLevelVictoryRewards(
                 summary.campCurrencyGranted += item.second;
             }
         }
+        // Apply skill_level cap upgrade BEFORE card_unlock so all existing & newly unlocked
+        // cards promote to maxSkillLevel (obj_battle_pause_manager/Step_2.gml:57-77).
+        if (drops.skillLevelUnlock > save.maxSkillLevel) {
+            save.maxSkillLevel = std::clamp(drops.skillLevelUnlock, 0, 8);
+            for (auto& oc : save.cards) {
+                oc.skill = std::max(oc.skill, save.maxSkillLevel);
+                save.materials["pc_card_skill:" + oc.id] = oc.skill;
+            }
+        }
+        const int initSkill = std::clamp(save.maxSkillLevel, 0, 8);
         for (const auto& cid : drops.cardUnlocks) {
             const int maxSh = cardMaxShapeByCatalog_.count(cid) ? cardMaxShapeByCatalog_.find(cid)->second : kMaxCardShapeIndex;
             const int pendingSh = std::clamp(GetMapInt(save.materials, "unlocked_shape:" + cid, 0), 0, maxSh);
@@ -3085,6 +3503,11 @@ LevelVictorySummary ProgressionSystem::ApplyLevelVictoryRewards(
                 oc.star = 0;
                 oc.maxShape = pendingSh;
                 oc.shape = pendingSh;
+                oc.skill = initSkill;
+                save.materials["unlocked_star:" + cid] = 0;
+                save.pcMeta["pc_card_max_level:" + cid] = "0";
+                save.materials["unlocked_shape:" + cid] = pendingSh;
+                save.materials["pc_card_skill:" + cid] = initSkill;
                 save.cards.push_back(std::move(oc));
                 summary.unlockedCards.push_back(cid);
             }
@@ -3103,9 +3526,6 @@ LevelVictorySummary ProgressionSystem::ApplyLevelVictoryRewards(
             save.playerLevel = std::min(kMaxPlayerLevel, drops.playerLevelUnlock);
             summary.leveledUp = true;
         }
-        if (drops.skillLevelUnlock > save.maxSkillLevel) {
-            save.maxSkillLevel = std::clamp(drops.skillLevelUnlock, 0, 8);
-        }
     } else {
         const int fallbackGold = (isFirstClear ? 1000 : 400) * tier;
         save.gold += fallbackGold;
@@ -3116,8 +3536,30 @@ LevelVictorySummary ProgressionSystem::ApplyLevelVictoryRewards(
         summary.grantedMaterials[spiceId] += spiceAmt;
     }
 
+    // 1b. First-clear +1 deck slot on the 7 upstream slot-reward levels, plus shovel & crown upgrades
+    // (obj_battle_pause_manager/Create_0.gml:9 & Step_2.gml:33-53).
+    if (isFirstClear) {
+        if (IsSlotUnlockRewardLevel(levelId)) {
+            SetMaxDeckSlots(save, std::min(kAbsoluteMaxDeckSlots, GetMaxDeckSlots(save) + 1));
+        }
+        if (levelId == "abyss" &&
+            static_cast<int>(GetShovelLevel(save)) < static_cast<int>(ShovelLevel::Copper)) {
+            SetShovelLevel(save, ShovelLevel::Copper);
+        } else if (levelId == "macchiato_port" &&
+                   static_cast<int>(GetShovelLevel(save)) < static_cast<int>(ShovelLevel::Silver)) {
+            SetShovelLevel(save, ShovelLevel::Silver);
+        } else if (levelId == "snowcap_volcano" &&
+                   static_cast<int>(GetShovelLevel(save)) < static_cast<int>(ShovelLevel::Gold)) {
+            SetShovelLevel(save, ShovelLevel::Gold);
+        }
+        if (levelId == "tower_cake_35_3") {
+            save.pcMeta["pc_player_crown_version"] = "3.2.0.0";
+        }
+    }
+
     // 2. Apply maps.json node evolution rewards (Magic Tower Cake 1转/2转 unlocks!)
     if (meta && !meta->shapeRewards.empty()) {
+        const int initSkill = std::clamp(save.maxSkillLevel, 0, 8);
         for (const auto& sr : meta->shapeRewards) {
             int maxAllowedShape = kMaxCardShapeIndex;
             auto shIt = cardMaxShapeByCatalog_.find(sr.cardId);
@@ -3140,6 +3582,10 @@ LevelVictorySummary ProgressionSystem::ApplyLevelVictoryRewards(
                 newCard.star = 0;
                 newCard.maxShape = targetSh;
                 newCard.shape = targetSh;
+                newCard.skill = initSkill;
+                save.materials["unlocked_star:" + sr.cardId] = 0;
+                save.pcMeta["pc_card_max_level:" + sr.cardId] = "0";
+                save.materials["pc_card_skill:" + sr.cardId] = initSkill;
                 save.cards.push_back(std::move(newCard));
                 summary.unlockedCards.push_back(sr.cardId);
                 if (targetSh > 0) {
@@ -3147,34 +3593,36 @@ LevelVictorySummary ProgressionSystem::ApplyLevelVictoryRewards(
                 }
             }
         }
-        if (summary.goldGranted == 0) {
-            const int towerGold = isFirstClear ? 1500 : 500;
-            save.gold += towerGold;
-            summary.goldGranted += towerGold;
-        }
     }
 
-    // 3. Ensure Explore Camp / Desert chapters grant campCurrency on first clear
-    if ((mapId == "explore_camp" || mapId == "desert_trip") && isFirstClear && summary.campCurrencyGranted == 0) {
-        AddMaterial(save, "less_camp_coin", 1);
-        summary.grantedMaterials["less_camp_coin"] += 1;
-        summary.campCurrencyGranted += 1;
+    // 3. Key story/elite boss kill flags & Lv.6 -> Lv.7 Temple unlock
+    // (obj_mario_mouse/Destroy_0.gml + obj_arno/Destroy_0.gml + obj_battle_pause_manager/Step_2.gml:39-41).
+    if (levelId == "cookie_island" || levelId == "salad_island_land" ||
+        levelId == "salad_island_water" || levelId == "temple") {
+        save.settings["pc_mario_mouse_killed"] = true;
     }
-
-    // 3b. Key story/temple/abyss/tower nodes maintain elite mode unlocked.
+    if (levelId == "mousse_island" || levelId == "champagne_island_land" ||
+        levelId == "champagne_island_water" || levelId == "temple" || levelId == "abyss") {
+        save.settings["pc_arno_killed"] = true;
+    }
     if (levelId == "champagne_island_water" || levelId == "temple" || levelId == "abyss" ||
         mapId == "tower_cake" || mapId == "volcanic_ruins" || mapId == "undersea_vortex" ||
         levelId.rfind("temple", 0) == 0 || levelId.rfind("abyss", 0) == 0 ||
         levelId.rfind("tower_cake", 0) == 0) {
         save.eliteUnlocked = true;
     }
-
-    // 4. Player EXP & smooth level-up curve
-    const int expGain = (isFirstClear ? 220 : 90) * tier;
-    summary.expGranted = expGain;
-    if (AddPlayerExp(save, expGain)) {
+    if (save.eliteUnlocked &&
+        GetSettingFlag(save, "pc_mario_mouse_killed") &&
+        GetSettingFlag(save, "pc_arno_killed") &&
+        save.playerLevel < 7) {
+        save.playerLevel = 7;
         summary.leveledUp = true;
     }
+
+    // 4. Sync Lv.20 / Lv.36 chapter task heads (no synthetic battle EXP in upstream v3.2.0,
+    // preventing early level-skipping past story gates).
+    SyncLevelGatedTaskHeads(save, tasks_);
+    summary.expGranted = 0;
     summary.newPlayerLevel = save.playerLevel;
     return summary;
 }
@@ -3211,7 +3659,16 @@ bool ProgressionSystem::LoadCustomLevelFromJson(
     }
 
     outCfg = LevelConfig{};
-    outCfg.version = root.GetString("version", "1.5");
+    const JsonValue* verVal = root.Get("version");
+    const bool isRealVersion = (verVal != nullptr && verVal->IsNumber());
+    const double versionNum = isRealVersion ? verVal->AsDouble(1.5) : 1.5;
+    if (isRealVersion) {
+        char vbuf[32];
+        std::snprintf(vbuf, sizeof(vbuf), "%.3g", versionNum);
+        outCfg.version = vbuf;
+    } else {
+        outCfg.version = root.GetString("version", "1.5");
+    }
     const std::string dispName = root.GetString("display_name");
     outCfg.levelName = !dispName.empty() ? dispName : root.GetString("level_name", "实验室工坊关卡");
 
@@ -3232,15 +3689,21 @@ bool ProgressionSystem::LoadCustomLevelFromJson(
     outCfg.firstWaveDelaySec = std::max(1.0f, root.GetFloat("first_wave_delay", root.GetFloat("prepare_time", 20.0f)));
     outCfg.totalWaves = std::max(1, root.GetInt("total_waves", 1));
     outCfg.eliteWave = root.GetInt("elite_wave", 2);
-    outCfg.bossWave = root.GetInt("boss_wave", outCfg.totalWaves);
+    const int explicitBossWave = root.GetInt("boss_wave", 0);
+    outCfg.bossWave = explicitBossWave;
 
     const float rawHpMod = root.GetFloat("hp_modify", 1.0f);
     const float hpModify = (rawHpMod > 0.01f) ? rawHpMod : 1.0f;
 
-    const float minWaveRaw = root.GetFloat("min_wave_time", 9.0f);
-    const int defaultSubDelay = (minWaveRaw >= 60.0f)
-        ? std::clamp(static_cast<int>(minWaveRaw), 60, 3600)
-        : std::clamp(static_cast<int>(std::max(1.0f, minWaveRaw) * static_cast<float>(kLogicFramesPerSec)), 60, 3600);
+    auto parseWaveFrames = [](float rawVal, int fallbackFrames) -> int {
+        if (rawVal <= 0.0f) return fallbackFrames;
+        if (rawVal >= 60.0f) return static_cast<int>(std::lround(rawVal));
+        return static_cast<int>(std::lround(rawVal * static_cast<float>(kLogicFramesPerSec)));
+    };
+    outCfg.minWaveFrames = parseWaveFrames(root.GetFloat("min_wave_time", -1.0f), 240);
+    outCfg.maxWaveFrames = parseWaveFrames(root.GetFloat("max_wave_time", -1.0f), 1500);
+    const float hpRatioRaw = root.GetFloat("hp_ratio", 0.2f);
+    outCfg.hpRatio = hpRatioRaw > 0.0f ? hpRatioRaw : 0.2f;
 
     // Initialize grid
     outCfg.grid.assign(
@@ -3271,40 +3734,53 @@ bool ProgressionSystem::LoadCustomLevelFromJson(
             WaveConfig wc{};
             wc.waveIndex = waveSeq;
             wc.isElite = wVal.GetBool("elite_wave", false) || (waveSeq == outCfg.eliteWave);
-            const std::string bossId = wVal.GetString("boss");
+            wc.bossId = wVal.GetString("boss");
+            wc.boss2Id = wVal.GetString("boss2");
             wc.isBoss = wVal.GetBool("boss_wave", false) ||
-                        (!bossId.empty() && (waveSeq == outCfg.bossWave || catalog.FindBoss(bossId) != nullptr));
+                        (!wc.bossId.empty() &&
+                         ((explicitBossWave > 0 && waveSeq == explicitBossWave) ||
+                          catalog.FindBoss(wc.bossId) != nullptr));
+            const float b1 = wVal.GetFloat("boss_1_hp_modify", 1.0f);
+            wc.boss1HpModify = b1 > 0.01f ? b1 : 1.0f;
+            const float b2 = wVal.GetFloat("boss_2_hp_modify", 1.0f);
+            wc.boss2HpModify = b2 > 0.01f ? b2 : 1.0f;
 
             if (const JsonValue* swArr = wVal.Get("subwaves"); swArr && swArr->IsArray()) {
                 for (size_t swi = 0; swi < swArr->arrVal.size(); ++swi) {
                     const JsonValue& swVal = swArr->arrVal[swi];
                     SubWaveConfig swc{};
                     const float localMin = swVal.GetFloat("local_min_wave_time", -1.0f);
-                    if (localMin > 0.5f) {
-                        swc.delayFrames = (localMin >= 60.0f)
-                            ? std::clamp(static_cast<int>(localMin), 30, 3600)
-                            : std::clamp(static_cast<int>(localMin * static_cast<float>(kLogicFramesPerSec)), 30, 3600);
-                    } else {
-                        swc.delayFrames = defaultSubDelay;
-                    }
+                    const float localMax = swVal.GetFloat("local_max_wave_time", -1.0f);
+                    swc.minWaveFrames = (localMin > 0.0f)
+                        ? parseWaveFrames(localMin, outCfg.minWaveFrames)
+                        : outCfg.minWaveFrames;
+                    swc.maxWaveFrames = (localMax > 0.0f)
+                        ? parseWaveFrames(localMax, outCfg.maxWaveFrames)
+                        : outCfg.maxWaveFrames;
+                    swc.delayFrames = swc.maxWaveFrames;
 
-                    if (swi == 0 && wc.isBoss && !bossId.empty()) {
+                    if (swi == 0 && wc.isBoss && !wc.bossId.empty()) {
                         EnemySpawnEntry bossSpawn{};
-                        bossSpawn.enemyId = bossId;
+                        bossSpawn.enemyId = wc.bossId;
                         bossSpawn.row = outCfg.mapRows / 2;
-                        bossSpawn.hpMultiplier = hpModify;
+                        bossSpawn.hpMultiplier = wc.boss1HpModify;
                         bossSpawn.isBoss = true;
                         swc.spawns.push_back(std::move(bossSpawn));
+                        if (!wc.boss2Id.empty()) {
+                            swc.spawns.push_back({wc.boss2Id, -1, 0, wc.boss2HpModify, true});
+                        }
                     }
 
                     if (const JsonValue* eArr = swVal.Get("enemy_list"); eArr && eArr->IsArray()) {
                         for (const auto& eVal : eArr->arrVal) {
                             EnemySpawnEntry se{};
                             se.enemyId = eVal.GetString("type", eVal.GetString("id"));
-                            se.row = eVal.GetInt("row", -1);
+                            const int rawRow = eVal.GetInt("row", -1);
+                            se.row = (rawRow > 0) ? (rawRow - 1) : -1;
                             se.delayFrames = std::max(0, eVal.GetInt("delay", 0));
-                            se.hpMultiplier = hpModify * std::max(0.1f, eVal.GetFloat("hp_multiplier", 1.0f));
                             se.isBoss = eVal.GetBool("is_boss", false) || (catalog.FindBoss(se.enemyId) != nullptr);
+                            const float baseMod = se.isBoss ? 1.0f : hpModify;
+                            se.hpMultiplier = baseMod * std::max(0.1f, eVal.GetFloat("hp_multiplier", 1.0f));
                             if (!se.enemyId.empty()) {
                                 swc.spawns.push_back(std::move(se));
                             }
@@ -3315,10 +3791,15 @@ bool ProgressionSystem::LoadCustomLevelFromJson(
                         wc.subwaves.push_back(std::move(swc));
                     }
                 }
-            } else if (!bossId.empty()) {
+            } else if (!wc.bossId.empty()) {
                 SubWaveConfig swc{};
-                swc.delayFrames = defaultSubDelay;
-                swc.spawns.push_back({bossId, outCfg.mapRows / 2, 0, hpModify, true});
+                swc.minWaveFrames = outCfg.minWaveFrames;
+                swc.maxWaveFrames = outCfg.maxWaveFrames;
+                swc.delayFrames = outCfg.maxWaveFrames;
+                swc.spawns.push_back({wc.bossId, outCfg.mapRows / 2, 0, wc.boss1HpModify, true});
+                if (!wc.boss2Id.empty()) {
+                    swc.spawns.push_back({wc.boss2Id, -1, 0, wc.boss2HpModify, true});
+                }
                 wc.isBoss = true;
                 wc.subwaves.push_back(std::move(swc));
             }
@@ -3330,6 +3811,14 @@ bool ProgressionSystem::LoadCustomLevelFromJson(
         }
         if (!outCfg.waves.empty()) {
             outCfg.totalWaves = static_cast<int>(outCfg.waves.size());
+            if (outCfg.bossWave <= 0) {
+                for (size_t wi = 0; wi < outCfg.waves.size(); ++wi) {
+                    if (outCfg.waves[wi].isBoss) {
+                        outCfg.bossWave = static_cast<int>(wi + 1);
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -3338,7 +3827,7 @@ bool ProgressionSystem::LoadCustomLevelFromJson(
 
 std::string ProgressionSystem::BuildSampleLaboratoryLevelJson() {
     return R"JSON({
-  "version": "1.5",
+  "version": 1.5,
   "level_name": "lab_workshop_showcase",
   "display_name": "实验室工坊：全明星试炼",
   "author": "FVM HarmonyOS Workshop",
@@ -3353,7 +3842,8 @@ std::string ProgressionSystem::BuildSampleLaboratoryLevelJson() {
   "elite_wave": 2,
   "boss_wave": 3,
   "hp_modify": 1.0,
-  "min_wave_time": 10,
+  "min_wave_time": 240,
+  "max_wave_time": 1500,
   "map": [
     [{"type":"normal"},{"type":"normal"},{"type":"normal"},{"type":"normal"},{"type":"normal"},{"type":"normal"},{"type":"normal"},{"type":"normal"},{"type":"normal"}],
     [{"type":"normal"},{"type":"normal"},{"type":"normal"},{"type":"normal"},{"type":"normal"},{"type":"normal"},{"type":"normal"},{"type":"normal"},{"type":"normal"}],
@@ -3367,20 +3857,20 @@ std::string ProgressionSystem::BuildSampleLaboratoryLevelJson() {
     {
       "boss_wave": false,
       "subwaves": [
-        {"enemy_list": [{"type":"normal_mouse","row":0},{"type":"paper_boat_mouse","row":3},{"type":"skateboard_mouse","row":6}]}
+        {"enemy_list": [{"type":"normal_mouse","row":1},{"type":"paper_boat_mouse","row":4},{"type":"skateboard_mouse","row":7}]}
       ]
     },
     {
       "boss_wave": false,
       "subwaves": [
-        {"enemy_list": [{"type":"football_fan_mouse","row":1},{"type":"diver_mouse","row":2},{"type":"landlady_mouse","row":5},{"type":"iron_pan_mouse","row":6}]}
+        {"enemy_list": [{"type":"football_fan_mouse","row":2},{"type":"diver_mouse","row":3},{"type":"landlady_mouse","row":6},{"type":"iron_pan_mouse","row":7}]}
       ]
     },
     {
       "boss_wave": true,
       "boss": "mario_mouse",
       "subwaves": [
-        {"enemy_list": [{"type":"ninja_mouse","row":0},{"type":"frog_prince_mouse","row":3},{"type":"repairman_mouse","row":5}]}
+        {"enemy_list": [{"type":"ninja_mouse","row":1},{"type":"frog_prince_mouse","row":4},{"type":"repairman_mouse","row":6}]}
       ]
     }
   ]
@@ -3487,7 +3977,20 @@ void ProgressionSystem::SetHighFpsInterpEnabled(SaveData& save, bool enabled) co
 
 bool ProgressionSystem::GetConfigFlag(const SaveData& save, const std::string& key, bool defaultVal) const {
     auto it = save.pcMeta.find(key);
-    if (it == save.pcMeta.end()) return defaultVal;
+    if (it == save.pcMeta.end()) {
+        if (key == "cfg_card_hp_bar") {
+            auto modeIt = save.pcMeta.find("cfg_hp_bar_mode");
+            if (modeIt != save.pcMeta.end() && !modeIt->second.empty()) {
+                return ParseIntSafe(modeIt->second, 0) >= 1;
+            }
+        } else if (key == "cfg_enemy_hp_bar") {
+            auto modeIt = save.pcMeta.find("cfg_hp_bar_mode");
+            if (modeIt != save.pcMeta.end() && !modeIt->second.empty()) {
+                return ParseIntSafe(modeIt->second, 0) >= 2;
+            }
+        }
+        return defaultVal;
+    }
     const std::string& v = it->second;
     if (v == "1" || v == "true" || v == "True" || v == "TRUE") return true;
     if (v == "0" || v == "false" || v == "False" || v == "FALSE") return false;
@@ -3501,12 +4004,35 @@ void ProgressionSystem::SetConfigFlag(SaveData& save, const std::string& key, bo
 
 int ProgressionSystem::GetConfigInt(const SaveData& save, const std::string& key, int defaultVal) const {
     auto it = save.pcMeta.find(key);
-    if (it == save.pcMeta.end() || it->second.empty()) return defaultVal;
-    return ParseIntSafe(it->second, defaultVal);
+    if (it == save.pcMeta.end() || it->second.empty()) {
+        if (key == "cfg_ui_anim") {
+            auto alt = save.pcMeta.find("cfg_anim_level");
+            if (alt != save.pcMeta.end() && !alt->second.empty()) {
+                return std::clamp(ParseIntSafe(alt->second, defaultVal), 0, 2);
+            }
+        } else if (key == "cfg_anim_level") {
+            auto alt = save.pcMeta.find("cfg_ui_anim");
+            if (alt != save.pcMeta.end() && !alt->second.empty()) {
+                return std::clamp(ParseIntSafe(alt->second, defaultVal), 0, 2);
+            }
+        }
+        return defaultVal;
+    }
+    const int parsed = ParseIntSafe(it->second, defaultVal);
+    if (key == "cfg_ui_anim" || key == "cfg_anim_level") {
+        return std::clamp(parsed, 0, 2);
+    }
+    return parsed;
 }
 
 void ProgressionSystem::SetConfigInt(SaveData& save, const std::string& key, int value) const {
     if (key.empty()) return;
+    if (key == "cfg_ui_anim" || key == "cfg_anim_level") {
+        const std::string clamped = std::to_string(std::clamp(value, 0, 2));
+        save.pcMeta["cfg_ui_anim"] = clamped;
+        save.pcMeta["cfg_anim_level"] = clamped;
+        return;
+    }
     save.pcMeta[key] = std::to_string(value);
 }
 
@@ -3524,6 +4050,196 @@ void ProgressionSystem::SetConfigFloat(SaveData& save, const std::string& key, f
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%.3f", static_cast<double>(value));
     save.pcMeta[key] = buf;
+}
+
+bool ProgressionSystem::LoadGlobalConfig(const std::string& configPath, SaveData& targetSave) const {
+    if (configPath.empty()) return false;
+    std::FILE* fp = std::fopen(configPath.c_str(), "rb");
+    if (!fp) return false;
+
+    std::string raw;
+    char chunk[1024];
+    for (;;) {
+        const size_t n = std::fread(chunk, 1, sizeof(chunk), fp);
+        if (n > 0) raw.append(chunk, n);
+        if (n < sizeof(chunk)) {
+            const bool err = (std::ferror(fp) != 0);
+            std::fclose(fp);
+            if (err) return false;
+            break;
+        }
+    }
+    if (raw.empty()) return false;
+
+    auto applyKeyVal = [&](const std::string& rawKey, const std::string& valStr) {
+        const std::string metaKey = MapIniSettingKeyToMetaKey(rawKey);
+        if (metaKey.empty()) return;
+        if (metaKey == "pc_difficulty") {
+            const int diff = std::clamp(ParseIntSafe(valStr, 1), 0, 3);
+            targetSave.pcMeta["pc_difficulty"] = std::to_string(diff);
+        } else if (metaKey == "cfg_ui_anim" || metaKey == "cfg_anim_level") {
+            const int anim = std::clamp(ParseIntSafe(valStr, 1), 0, 2);
+            const std::string s = std::to_string(anim);
+            targetSave.pcMeta["cfg_ui_anim"] = s;
+            targetSave.pcMeta["cfg_anim_level"] = s;
+        } else {
+            targetSave.pcMeta[metaKey] = valStr;
+        }
+    };
+
+    JsonValue root;
+    if (ParseJsonLenient(raw, root) && root.IsObject()) {
+        const JsonValue* settingsObj = root.Get("settings");
+        const JsonValue& table = (settingsObj && settingsObj->IsObject()) ? *settingsObj : root;
+        bool appliedAny = false;
+        for (const auto& kv : table.objVal) {
+            std::string valStr;
+            if (kv.second.IsString()) {
+                valStr = kv.second.strVal;
+            } else if (kv.second.IsBool()) {
+                valStr = kv.second.boolVal ? "1" : "0";
+            } else if (kv.second.IsNumber()) {
+                const double dv = kv.second.numVal;
+                if (std::fabs(dv - std::round(dv)) < 1e-6) {
+                    valStr = std::to_string(static_cast<long long>(std::llround(dv)));
+                } else {
+                    char buf[32];
+                    std::snprintf(buf, sizeof(buf), "%.3f", dv);
+                    valStr = buf;
+                }
+            } else {
+                continue;
+            }
+            const std::string mapped = MapIniSettingKeyToMetaKey(kv.first);
+            if (!mapped.empty()) {
+                applyKeyVal(kv.first, valStr);
+                appliedAny = true;
+            }
+        }
+        return appliedAny || table.objVal.empty();
+    }
+
+    // Fallback: parse legacy GameMaker config.ini [settings] key=value lines.
+    bool inSettings = true;
+    bool parsedIni = false;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t eol = raw.find('\n', pos);
+        if (eol == std::string::npos) eol = raw.size();
+        std::string line = raw.substr(pos, eol - pos);
+        pos = eol + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+            line.pop_back();
+        }
+        size_t lead = 0;
+        while (lead < line.size() && (line[lead] == ' ' || line[lead] == '\t')) ++lead;
+        if (lead > 0) line.erase(0, lead);
+        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            const std::string sec = line.substr(1, line.size() - 2);
+            inSettings = (sec == "settings" || sec == "Settings");
+            continue;
+        }
+        if (!inSettings) continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq);
+        std::string v = line.substr(eq + 1);
+        while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
+        while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(0, 1);
+        if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
+            v = v.substr(1, v.size() - 2);
+        }
+        const std::string mapped = MapIniSettingKeyToMetaKey(k);
+        if (!mapped.empty()) {
+            if (k == "pause_filter") {
+                // Upstream pause_filter=true disables pause dim -> cfg_pause_dim=0.
+                const bool disableDim = (v == "1" || v == "true" || v == "True");
+                targetSave.pcMeta["cfg_pause_dim"] = disableDim ? "0" : "1";
+            } else {
+                applyKeyVal(k, v);
+            }
+            parsedIni = true;
+        }
+    }
+    return parsedIni;
+}
+
+bool ProgressionSystem::SaveGlobalConfig(const std::string& configPath, const SaveData& sourceSave) const {
+    if (configPath.empty()) return false;
+    if (!EnsureParentDirs(configPath)) return false;
+
+    std::vector<std::pair<std::string, std::string>> entries;
+    auto putEntry = [&](const std::string& k, const std::string& v) {
+        for (auto& kv : entries) {
+            if (kv.first == k) {
+                kv.second = v;
+                return;
+            }
+        }
+        entries.emplace_back(k, v);
+    };
+
+    putEntry("pc_difficulty", std::to_string(GetGameDifficulty(sourceSave)));
+    putEntry("cfg_card_hp_bar", GetConfigFlag(sourceSave, "cfg_card_hp_bar", false) ? "1" : "0");
+    putEntry("cfg_enemy_hp_bar", GetConfigFlag(sourceSave, "cfg_enemy_hp_bar", false) ? "1" : "0");
+    putEntry("cfg_screen_shake", GetConfigFlag(sourceSave, "cfg_screen_shake", true) ? "1" : "0");
+    putEntry("cfg_screen_flash", GetConfigFlag(sourceSave, "cfg_screen_flash", true) ? "1" : "0");
+    putEntry("cfg_pause_dim", GetConfigFlag(sourceSave, "cfg_pause_dim", true) ? "1" : "0");
+    putEntry("cfg_replace_place", GetConfigFlag(sourceSave, "cfg_replace_place", false) ? "1" : "0");
+    putEntry("cfg_quick_place", GetConfigFlag(sourceSave, "cfg_quick_place", false) ? "1" : "0");
+    putEntry("cfg_lose_focus_pause", GetConfigFlag(sourceSave, "cfg_lose_focus_pause", true) ? "1" : "0");
+    putEntry("cfg_high_fps_interp", GetConfigFlag(sourceSave, "cfg_high_fps_interp", true) ? "1" : "0");
+    putEntry("cfg_muted", GetConfigFlag(sourceSave, "cfg_muted", false) ? "1" : "0");
+
+    const int uiAnim = GetConfigInt(sourceSave, "cfg_ui_anim", 1);
+    putEntry("cfg_ui_anim", std::to_string(uiAnim));
+    putEntry("cfg_anim_level", std::to_string(uiAnim));
+
+    for (const auto& kv : sourceSave.pcMeta) {
+        if (!IsGlobalConfigMetaKey(kv.first)) continue;
+        if (kv.first == "pc_difficulty") {
+            putEntry("pc_difficulty", std::to_string(std::clamp(ParseIntSafe(kv.second, 1), 0, 3)));
+        } else if (kv.first == "cfg_ui_anim" || kv.first == "cfg_anim_level") {
+            const std::string s = std::to_string(std::clamp(ParseIntSafe(kv.second, uiAnim), 0, 2));
+            putEntry("cfg_ui_anim", s);
+            putEntry("cfg_anim_level", s);
+        } else {
+            putEntry(kv.first, kv.second);
+        }
+    }
+
+    std::sort(entries.begin(), entries.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    std::string json = "{\n  \"version\": 1,\n  \"settings\": {\n";
+    for (size_t i = 0; i < entries.size(); ++i) {
+        json += "    \"";
+        json += EscapeJsonString(entries[i].first);
+        json += "\": \"";
+        json += EscapeJsonString(entries[i].second);
+        json += (i + 1 < entries.size()) ? "\",\n" : "\"\n";
+    }
+    json += "  }\n}\n";
+
+    const std::string tmpPath = configPath + ".tmp";
+    std::FILE* fp = std::fopen(tmpPath.c_str(), "wb");
+    if (!fp) return false;
+    const size_t written = std::fwrite(json.data(), 1, json.size(), fp);
+    const int flushRc = std::fflush(fp);
+    const int closeRc = std::fclose(fp);
+    if (written != json.size() || flushRc != 0 || closeRc != 0) {
+        std::remove(tmpPath.c_str());
+        return false;
+    }
+    if (std::rename(tmpPath.c_str(), configPath.c_str()) != 0) {
+        std::remove(configPath.c_str());
+        if (std::rename(tmpPath.c_str(), configPath.c_str()) != 0) {
+            std::remove(tmpPath.c_str());
+            return false;
+        }
+    }
+    return true;
 }
 
 void ProgressionSystem::SaveCustomDeckSlot(

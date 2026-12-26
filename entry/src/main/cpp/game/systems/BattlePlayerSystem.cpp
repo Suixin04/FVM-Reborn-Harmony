@@ -1,6 +1,7 @@
 #include "game/systems/BattlePlayerSystem.h"
 
 #include "game/core/BattleEventBus.h"
+#include "game/systems/SpriteAnimSystem.h"
 #include "game/core/BehaviorRegistry.h"
 
 #include <algorithm>
@@ -13,11 +14,15 @@ namespace fvm {
 namespace {
 
 constexpr float kPlayerBaseHp = 600.0f;
+constexpr float kPlayerFootOffsetY = 22.0f;
+constexpr float kBulletScale16 = 1.6f / 1.8f; // FvmGameApp draws bullets at 1.8f * scale
+constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+constexpr int kWeaponAttackWindupFrames = 6 * 6; // attack_anim(6) * flash_speed(6)
 constexpr int kActiveGemAnchorX = 390;
 constexpr int kActiveGemAnchorY = 213;
 constexpr int kActiveGemStepY = 80;
 constexpr int kBannerLifetimeFrames = 102;
-constexpr float kBubbleRangeCells = 3.75f;
+constexpr float kBubbleRangePx = 268.0f * 1.8f; // spr_coffeepot_bullet bbox_right(268) * 1.8x
 constexpr float kIceEggRadius = 200.0f;
 constexpr float kIceEggSplashRatio = 0.50f;
 constexpr int kFreezeDurationFrames = 8 * 60;
@@ -73,8 +78,9 @@ bool BombHitEnemy(BattleWorld& world, EnemyBase& e, float dmg,
         return true;
     }
     if (ashVfx != nullptr && ashVfx[0] != '\0') {
-        BattleEventBus::Instance().EmitVfx(ashVfx, e.x, e.y - 12.0f, 1.6f, 24);
+        BattleEventBus::Instance().EmitVfx(ashVfx, e.x, e.y + 14.0f, 1.6f, 90);
     }
+    SpriteAnimSystem::NotifyEnemyAshKilled(e.id);
     e.hp = 0.0f;
     return false;
 }
@@ -145,7 +151,125 @@ int HotkeyToGemIndex(int32_t keyCode) {
     return -1;
 }
 
-// ==================== Player Card ====================
+// ==================== Player Card & Upstream Weapon Targeting ====================
+
+bool IsStationaryObstacleEnemy(const EnemyBase& e) {
+    const std::string& id = e.enemyId;
+    return id == "obstacle" || id == "barrier" || id == "cactus_mouse_bullet" ||
+           id == "angelababy_diamond" || id == "ice_giant_mouse_ice_spike" ||
+           id == "ice_giant_mouse_ice_barrier" || id == "snow_giant_mouse_grave" ||
+           id == "pharaoh_coffin" || id == "mario_pipeline" ||
+           id == "beverage_skill_1_bullet";
+}
+
+bool IsBreakdancingEnemy(const EnemyBase& e) {
+    return (e.enemyId == "non_mainstream_mouse" || e.enemyId == "little_monster_mouse") &&
+           !e.isFrozen && !e.isStun && e.state != EnemyState::Attack &&
+           (e.state == EnemyState::Acting || e.spriteName.find("_dance_") != std::string::npos);
+}
+
+// Mirrors scripts/can_target_on/can_target_on.gml :: can_target_on("track", enemy_target_type).
+bool CanWeaponTargetTrack(const EnemyBase& e) {
+    if (!e.alive || e.hp <= 0.0f || e.y <= 0.0f) return false;
+    if (e.feature == TargetFeature::Underground || e.state == EnemyState::Dig) return false;
+    if (e.enemyId == "ghost_mouse" && e.feature == TargetFeature::Air) return false;
+    if (IsStationaryObstacleEnemy(e) || IsBreakdancingEnemy(e)) return false;
+    return true;
+}
+
+// Mirrors scripts/can_target_on/can_target_on.gml :: can_target_on("throw", enemy_target_type).
+bool CanWeaponTargetThrow(const EnemyBase& e) {
+    if (!e.alive || e.hp <= 0.0f) return false;
+    if (e.feature == TargetFeature::Air ||
+        e.feature == TargetFeature::Underground ||
+        e.state == EnemyState::Dig) {
+        return false;
+    }
+    if (IsStationaryObstacleEnemy(e) || IsBreakdancingEnemy(e)) return false;
+    return true;
+}
+
+// Mirrors scripts/can_target_on/can_target_on.gml :: can_hit("pierce", enemy_target_type).
+bool CanWeaponHitPierce(const EnemyBase& e) {
+    if (!e.alive || e.hp <= 0.0f) return false;
+    if (e.feature == TargetFeature::Air ||
+        e.feature == TargetFeature::Underground ||
+        e.state == EnemyState::Dig) {
+        return false;
+    }
+    const bool submergedDiver =
+        (e.feature == TargetFeature::Underwater) ||
+        (e.spriteName == "spr_diver_mouse" && e.state != EnemyState::Attack &&
+         !e.isFrozen && !e.isStun);
+    if (submergedDiver) return false;
+    return true;
+}
+
+bool WeaponHasTargetOnField(
+    const BattleWorld& world,
+    const std::string& weaponId,
+    int col,
+    int row
+) {
+    const int cols = world.GetCols();
+    if (weaponId == "poseidon_dart_gun") {
+        // objects/obj_poseidon_dart_gun/Step_0.gml:38: can_target_on("track", target_type) && hp > 0
+        for (const auto& up : world.GetEnemies()) {
+            const EnemyBase* e = up.get();
+            if (e && CanWeaponTargetTrack(*e)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (weaponId == "double_water_gun") {
+        // objects/obj_double_water_gun/Step_0.gml:38: grid_row == other.grid_row && grid_col <= cols + 1
+        for (const auto& up : world.GetEnemies()) {
+            const EnemyBase* e = up.get();
+            if (e && e->alive && e->hp > 0.0f &&
+                e->gridRow == row && e->gridCol <= cols + 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (weaponId == "ice_spoon_crossbow" || weaponId == "double_ice_crossbow") {
+        // objects/obj_ice_spoon_crossbow/Step_0.gml:41: same row ahead && can_target_on("throw", target_type)
+        for (const auto& up : world.GetEnemies()) {
+            const EnemyBase* e = up.get();
+            if (e && e->gridRow == row &&
+                e->gridCol >= col && e->gridCol <= cols + 1 &&
+                CanWeaponTargetThrow(*e)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // objects/obj_steel_claw_gun/Step_0.gml:38 checks +-1 row ahead;
+    // objects/obj_player_character/Step_0.gml:68 & all other main weapons check same row ahead.
+    const int rowReach = (weaponId == "steel_claw_gun") ? 1 : 0;
+    for (const auto& up : world.GetEnemies()) {
+        const EnemyBase* e = up.get();
+        if (!e || !e->alive || e->hp <= 0.0f) continue;
+        if (std::abs(e->gridRow - row) <= rowReach &&
+            e->gridCol >= col && e->gridCol <= cols + 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string ResolveMainWeaponBattleSprite(const WeaponDef& w) {
+    if (w.id.empty()) return "";
+    // Fix upstream weapons_init.gml metadata anomalies where star_gun / bubble_gun
+    // stored *_icon in "sprite" even though 14-frame spr_star_gun / spr_bubble_gun exist.
+    const std::string canonical = "spr_" + w.id;
+    if (w.sprite.empty() ||
+        (w.sprite.size() > 5 && w.sprite.compare(w.sprite.size() - 5, 5, "_icon") == 0)) {
+        return canonical;
+    }
+    return w.sprite;
+}
 
 class PlayerCard final : public CardBase {
 public:
@@ -165,6 +289,7 @@ public:
         cycle = 78;
         originCycle = 78;
         state = CardState::Idle;
+        attackTimer = 0;
         hurtTime = 0;
         if (spriteName.empty()) spriteName = "spr_player_character";
     }
@@ -177,9 +302,18 @@ public:
             TriggerDefeat(world);
             return;
         }
-        if (flashValue > 0.0f) {
-            flashValue = std::max(0.0f, flashValue - 10.0f);
+        // Ticks sea-salt shield, iceTimer/isSlowdown, frozenTimer/isFrozen,
+        // medusaStatueTimer/isMedusaStatue, flashValue decay, and WorldToGrid sync.
+        // Returns early at IsNonPeriodicCard("player") so BattlePlayerSystem::TickMainWeapon
+        // drives state (Idle 0..7 / Attack 8..13) in 100% lockstep with the main weapon.
+        CardBase::OnStep(world);
+        if (!alive || hp <= 0.0f) {
+            hp = 0.0f;
+            alive = false;
+            TriggerDefeat(world);
+            return;
         }
+        // objects/obj_player_character/Step_0.gml:58-63: out-of-combat HP regeneration.
         if (hurtTime > 0) {
             --hurtTime;
         }
@@ -239,12 +373,17 @@ public:
         vy = 0.0f;
         collidesEnemy = true;
         collidesBrazier = true;
+        collidesObstacle = true;
+        collidesBounce = true;
     }
 
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused()) return;
         if (collidesBrazier && burnt < maxBurn) {
-            const GridCoord gc = world.WorldToGrid(x, y);
+            const float rowCenterY = (row >= 0 && row < world.GetRows())
+                                         ? world.GridToWorld(0, row).y
+                                         : y;
+            const GridCoord gc = world.WorldToGrid(x, rowCenterY);
             if (gc.valid && gc.row == row) {
                 for (const auto& up : world.GetCards()) {
                     const CardBase* c = up.get();
@@ -281,7 +420,10 @@ public:
     void OnStep(BattleWorld& world) override {
         if (world.IsPaused()) return;
         if (burnt < maxBurn) {
-            const GridCoord gc = world.WorldToGrid(x, y);
+            const float rowCenterY = (row >= 0 && row < world.GetRows())
+                                         ? world.GridToWorld(0, row).y
+                                         : y;
+            const GridCoord gc = world.WorldToGrid(x, rowCenterY);
             if (gc.valid && gc.row == row) {
                 for (const auto& up : world.GetCards()) {
                     const CardBase* c = up.get();
@@ -329,6 +471,8 @@ public:
         vx = 8.0f;
         vy = 0.0f;
         collidesEnemy = true;
+        collidesObstacle = true;
+        SpriteAnimSystem::SetBulletVisualTransform(id, 0.0f, kBulletScale16, kBulletScale16);
     }
 
     void OnHitEnemy(BattleWorld& world, EnemyBase& enemy) override {
@@ -382,23 +526,34 @@ public:
         vx = 8.0f;
         vy = 0.0f;
         collidesEnemy = true;
+        collidesBrazier = true;
+        collidesObstacle = true;
+        collidesBounce = true;
+        SpriteAnimSystem::SetBulletVisualTransform(id, 0.0f, kBulletScale16, kBulletScale16);
     }
 
     void OnUpdateMovement(BattleWorld& /*world*/) override {
-        x += moveSpeed;
+        x += vx;
+        float dy = 0.0f;
         if (targetRow >= 0) {
-            y += (targetY - y) * 0.15f;
+            dy = (targetY - y) * 0.15f;
+            y += dy;
             if (std::fabs(y - targetY) < 30.0f) {
                 row = targetRow;
             }
         }
+        float rotRad = (vx < 0.0f) ? 3.14159265f : 0.0f;
+        if (std::fabs(dy) > 0.25f) {
+            rotRad = std::atan2(dy, vx);
+        }
+        SpriteAnimSystem::SetBulletVisualTransform(id, rotRad, kBulletScale16, kBulletScale16);
     }
 };
 
 class PlayerBubbleBullet final : public BulletBase {
 public:
     float startX = 0.0f;
-    float rangePx = kBubbleRangeCells * kGridCellSizeX;
+    float rangePx = kBubbleRangePx;
 
     void OnCreate(BattleWorld& /*world*/) override {
         spriteName = "spr_coffeepot_bullet";
@@ -416,7 +571,7 @@ public:
         if (timer == 2) {
             for (const auto& up : world.GetEnemies()) {
                 EnemyBase* e = up.get();
-                if (!e || !e->alive || e->hp <= 0.0f || e->gridRow != row) continue;
+                if (!e || e->gridRow != row || !CanWeaponHitPierce(*e)) continue;
                 if (e->x < startX - 20.0f || e->x > startX + rangePx) continue;
                 if (!hitIds_.insert(e->id).second) continue;
                 e->OnTakeDamage(world, damage, DamageType::Pierce);
@@ -442,12 +597,14 @@ public:
 
     void OnCreate(BattleWorld& /*world*/) override {
         spriteName = "spr_iceeggboilerpult_bullet";
-        damageType = DamageType::Ice;
+        damageType = DamageType::Lobbed;
         collidesEnemy = false;
+        usesAtkBonus = true;
         targetType = TargetFeature::Land;
         moveSpeed = 0.0f;
         vx = 0.0f;
         vy = 0.0f;
+        SpriteAnimSystem::SetBulletVisualTransform(id, 45.0f * kDegToRad, 1.0f, 1.0f);
     }
 
     void Init(float sx, float sy, float tx, float ty, float frames) {
@@ -467,14 +624,32 @@ public:
         elapsed += 1.0f;
         const float u = std::min(1.0f, elapsed / flightFrames);
         x = startX + (targetX - startX) * u;
-        y = startY + (targetY - startY) * u - 4.0f * 140.0f * u * (1.0f - u);
+        // Upstream obj_ice_spoon_crossbow/Other_11.gml:30: total_distance_y = 600 -> peak 150px.
+        y = startY + (targetY - startY) * u - 4.0f * 150.0f * u * (1.0f - u);
+        if (usesAtkBonus && !atkModified) {
+            float bestBonus = -1.0f;
+            for (const auto& up : world.GetCards()) {
+                const CardBase* c = up.get();
+                if (!c || !c->alive || c->hp <= 0.0f || c->cardId != "fruit_tart") continue;
+                const bool covers =
+                    (c->gridRow == row && ((c->shape <= 0 && c->x >= x) || c->shape == 1)) ||
+                    (std::abs(c->gridRow - row) <= 1 && c->shape >= 2);
+                if (covers && c->atk > bestBonus) bestBonus = c->atk;
+            }
+            if (bestBonus > 0.0f) {
+                damage *= bestBonus;
+                atkModified = true;
+            }
+        }
+        // Matches obj_iceeggboilerpult_bullet: image_angle starts at -45 deg and spins -5 deg/frame.
+        const float angleDeg = -45.0f - 5.0f * static_cast<float>(timer);
+        SpriteAnimSystem::SetBulletVisualTransform(id, -angleDeg * kDegToRad, 1.0f, 1.0f);
         if (u > 0.5f) {
             for (const auto& up : world.GetEnemies()) {
                 EnemyBase* e = up.get();
-                if (!e || !e->alive || e->hp <= 0.0f) continue;
-                if (e->gridRow != row) continue;
+                if (!e || e->gridRow != row || !CanWeaponTargetThrow(*e)) continue;
                 if (std::fabs(e->x - x) <= 48.0f) {
-                    Explode(world, e->x, e->y, e->id);
+                    Explode(world, e->x, e->y + kPlayerFootOffsetY, e->id);
                     return;
                 }
             }
@@ -483,19 +658,20 @@ public:
             Explode(world, targetX, targetY, kInvalidEntityId);
             return;
         }
-        if (IsOutOfBounds()) alive = false;
+        if (x > 2200.0f || y > 1200.0f || x < -200.0f || y < -200.0f) alive = false;
     }
 
 private:
     void Explode(BattleWorld& world, float ex, float ey, EntityId hitId) {
         if (!alive) return;
+        const float logicalImpactY = ey - kPlayerFootOffsetY;
         EntityId primaryId = hitId;
         if (primaryId == kInvalidEntityId) {
             float best = 90.0f;
             for (const auto& up : world.GetEnemies()) {
                 const EnemyBase* e = up.get();
-                if (!e || !e->alive || e->hp <= 0.0f || e->gridRow != row) continue;
-                const float d = std::hypot(e->x - ex, e->y - ey);
+                if (!e || e->gridRow != row || !CanWeaponTargetThrow(*e)) continue;
+                const float d = std::hypot(e->x - ex, e->y - logicalImpactY);
                 if (d < best) {
                     best = d;
                     primaryId = e->id;
@@ -504,18 +680,19 @@ private:
         }
         for (const auto& up : world.GetEnemies()) {
             EnemyBase* e = up.get();
-            if (!e || !e->alive || e->hp <= 0.0f) continue;
+            if (!e || !CanWeaponTargetThrow(*e)) continue;
             if (e->gridRow < row - 1 || e->gridRow > row + 1) continue;
-            const float d = std::hypot(e->x - ex, e->y - ey);
+            const float d = std::hypot(e->x - ex, e->y - logicalImpactY);
             const bool isPrimary = (e->id == primaryId);
             if (d >= kIceEggRadius && !isPrimary) continue;
             const float dmg = isPrimary ? damage : damage * kIceEggSplashRatio;
-            e->OnTakeDamage(world, dmg, DamageType::Ice);
-            if (e->shieldHp <= 0.0f && e->iceTimer < 600) {
+            e->OnTakeDamage(world, dmg, DamageType::Lobbed);
+            if (e->alive && e->hp > 0.0f && e->iceTimer < 600) {
                 e->iceTimer = 600;
+                e->isSlowdown = true;
             }
         }
-        BattleEventBus::Instance().EmitVfx("spr_iceeggboilerpult_bullet_effect", ex, ey, 1.8f, 20);
+        BattleEventBus::Instance().EmitVfx("spr_iceeggboilerpult_bullet_effect", ex, ey, 1.8f, 24);
         BattleEventBus::Instance().EmitSfx("snd_egg_bullet", 0.6f);
         alive = false;
     }
@@ -540,7 +717,7 @@ public:
         ++timer;
 
         EnemyBase* target = world.FindEnemy(targetId);
-        if (target && (!target->alive || target->hp <= 0.0f)) {
+        if (target && !CanWeaponTargetTrack(*target)) {
             target = nullptr;
         }
 
@@ -548,7 +725,7 @@ public:
         EnemyBase* bestAny = nullptr;
         for (const auto& up : world.GetEnemies()) {
             EnemyBase* e = up.get();
-            if (!e || !e->alive || e->hp <= 0.0f || e->y <= 0.0f) continue;
+            if (!e || !CanWeaponTargetTrack(*e)) continue;
             if (e->feature == TargetFeature::Air) {
                 if (!bestAir || e->x < bestAir->x) bestAir = e;
             }
@@ -568,12 +745,13 @@ public:
         if (target) {
             targetId = target->id;
             const float tx = target->x;
-            const float ty = target->y - 75.0f;
+            const float ty = (target->y + 34.0f) - 75.0f;
             const float dx = tx - x;
             const float dy = ty - y;
             const float len = std::sqrt(dx * dx + dy * dy);
             if (len <= 36.0f) {
                 target->OnTakeDamage(world, damage, DamageType::Normal);
+                BattleEventBus::Instance().EmitVfx("spr_takoyaki_bullet_effect", x, y, 1.8f, 6);
                 BattleEventBus::Instance().EmitSfx("snd_hit2", 0.5f);
                 alive = false;
                 return;
@@ -584,8 +762,9 @@ public:
                 y += dy / len * step;
             }
             if (std::fabs(target->x - x) <= 44.0f &&
-                std::fabs((target->y - 75.0f) - y) <= 50.0f) {
+                std::fabs(((target->y + 34.0f) - 75.0f) - y) <= 50.0f) {
                 target->OnTakeDamage(world, damage, DamageType::Normal);
+                BattleEventBus::Instance().EmitVfx("spr_takoyaki_bullet_effect", x, y, 1.8f, 6);
                 BattleEventBus::Instance().EmitSfx("snd_hit2", 0.5f);
                 alive = false;
                 return;
@@ -594,7 +773,10 @@ public:
             targetId = kInvalidEntityId;
             x += moveSpeed;
         }
-        if (timer > 600 || IsOutOfBounds()) {
+        // Matches obj_takoyaki_bullet/Step_0.gml:43: image_angle = -timer * 6.
+        const float spinRad = 6.0f * static_cast<float>(timer) * kDegToRad;
+        SpriteAnimSystem::SetBulletVisualTransform(id, spinRad, 1.0f, 1.0f);
+        if (timer > 600 || x > 2200.0f || y > 1200.0f || x < -200.0f || y < -200.0f) {
             alive = false;
         }
     }
@@ -613,6 +795,8 @@ public:
         moveSpeed = 20.0f;
         vx = 0.0f;
         vy = 20.0f;
+        // Matches obj_howitzer_bullet/Create_0.gml:11: image_angle = 270 (pointing vertically down).
+        SpriteAnimSystem::SetBulletVisualTransform(id, 90.0f * kDegToRad, 1.0f, 1.0f);
     }
 
     void OnStep(BattleWorld& world) override {
@@ -620,6 +804,7 @@ public:
         ++timer;
         x = targetX;
         y += 20.0f;
+        SpriteAnimSystem::SetBulletVisualTransform(id, 90.0f * kDegToRad, 1.0f, 1.0f);
         if (y < targetY) return;
         y = targetY;
         Explode(world);
@@ -641,7 +826,7 @@ private:
         if (transformFlameValue > 0) {
             world.SpawnFlame(x, y, y + 25.0f, transformFlameValue);
         }
-        BattleEventBus::Instance().EmitVfx("spr_coke_bomb_explode", x, y, 1.8f, 30);
+        BattleEventBus::Instance().EmitVfx("spr_coke_bomb_explode", x, y, 1.8f, 35);
         BattleEventBus::Instance().EmitSfx("snd_bullet_explode", 0.7f);
         alive = false;
     }
@@ -762,6 +947,31 @@ void EnsurePlayerCardDef(BattleWorld& world) {
     world.RegisterCardDef(def);
 }
 
+void EnsureWoodenPlateCardDef(BattleWorld& world) {
+    if (world.FindCardDef("wooden_plate") != nullptr) return;
+    CardDef def{};
+    def.id = "wooden_plate";
+    def.featureType = "base";
+    def.attackType = AttackType::Support;
+    def.layer = CardLayer::Base;
+    def.cardSlotSprite = "spr_wooden_plate";
+
+    CardShapeStats st{};
+    st.name = "木盘子";
+    st.shape = 0;
+    st.plantType = "lilypad";
+    st.featureType = "water";
+    st.targetCard = "none";
+    st.hp.fill(300.0f);
+    st.cost.fill(25);
+    st.atk.fill(0.0f);
+    st.range.fill(0.0f);
+    st.cooldown.fill(450);
+    st.cycle.fill(0);
+    def.shapes.push_back(st);
+    world.RegisterCardDef(def);
+}
+
 } // namespace
 
 // ==================== BattlePlayerSystem ====================
@@ -802,13 +1012,23 @@ BattlePlayerSystem::GemRuntime* BattlePlayerSystem::FindGemMutable(
 
 void BattlePlayerSystem::InitGemCooldowns() {
     activeGemIndices_.clear();
+    hudGemIndices_.clear();
     for (size_t i = 0; i < mainGems_.size(); ++i) {
         GemRuntime& rt = mainGems_[i];
+        rt.hudSlot = -1;
+        rt.activeOrdinal = -1;
         if (IsActiveGemId(rt.def.id)) {
             rt.cooldownTimer = std::max(0, rt.def.firstCooldown) * 60;
+            rt.hudSlot = static_cast<int>(hudGemIndices_.size());
+            rt.activeOrdinal = static_cast<int>(activeGemIndices_.size());
             activeGemIndices_.push_back(i);
+            hudGemIndices_.push_back(i);
         } else if (rt.def.id == "flame_recover_gem") {
+            // Upstream Mouse_53.gml:41-45 & obj_flamerecover_gem: flame_recover_gem has
+            // obj != noone and spawns in the left HUD bar alongside active gems.
             rt.cooldownTimer = std::max(0, rt.def.firstCooldown) * 60;
+            rt.hudSlot = static_cast<int>(hudGemIndices_.size());
+            hudGemIndices_.push_back(i);
         }
     }
 }
@@ -821,6 +1041,7 @@ void BattlePlayerSystem::ResetForBattle(
     *this = BattlePlayerSystem{};
     RegisterPlayerBehaviors();
     EnsurePlayerCardDef(world);
+    EnsureWoodenPlateCardDef(world);
 
     const auto loadWeapon = [&](const std::string& slot, WeaponDef& outDef) -> bool {
         const std::string id = prog.GetEquippedWeaponInSlot(save, slot);
@@ -863,9 +1084,9 @@ void BattlePlayerSystem::ResetForBattle(
             }
         }
     };
-    loadGems("main_weapon", mainGems_);
-    loadGems("secondary_weapon", secondaryGems_);
-    loadGems("super_weapon", superGems_);
+    if (hasMainWeapon_) loadGems("main_weapon", mainGems_);
+    if (hasSecondaryWeapon_) loadGems("secondary_weapon", secondaryGems_);
+    if (hasSuperWeapon_) loadGems("super_weapon", superGems_);
 
     // Player attire (default spr_player_character, supports spr_player_attire_1..14).
     attireId_ = prog.GetEquippedPlayerAttire(save);
@@ -955,6 +1176,11 @@ void BattlePlayerSystem::SetDeployArmed(bool armed) {
 
 bool BattlePlayerSystem::CanDeployAt(const BattleWorld& world, int col, int row) const {
     if (deployed_) return false;
+    // Matches objects/obj_player_character/Mouse_53.gml:13:
+    // can_place_at_position(logical_x, logical_y, "normal", "amphi", "none").
+    if (world.FindCardDef("player") != nullptr) {
+        return world.CanPlaceCard("player", col, row, 0);
+    }
     const GridCell* cell = world.GetCell(col, row);
     if (!cell) return false;
     if (cell->terrain == TerrainType::Void || cell->terrain == TerrainType::Blocked) {
@@ -967,8 +1193,11 @@ bool BattlePlayerSystem::DeployAt(BattleWorld& world, int col, int row) {
     if (!CanDeployAt(world, col, row)) return false;
     const GridCell* cell = world.GetCell(col, row);
     if (!cell) return false;
+    // Matches objects/obj_player_character/Mouse_53.gml:27-30:
+    // Deploying on water automatically places a free wooden_plate on Base layer.
     if (cell->terrain == TerrainType::Water &&
         cell->cardLayers[static_cast<int>(CardLayer::Base)] == kInvalidEntityId) {
+        EnsureWoodenPlateCardDef(world);
         world.SpawnCardDirect("wooden_plate", col, row, 0, 0);
     }
 
@@ -985,9 +1214,13 @@ bool BattlePlayerSystem::DeployAt(BattleWorld& world, int col, int row) {
     pc->shapeFeature = "amphi";
     pc->spriteName = attireSprite_;
     pc->layer = CardLayer::Main;
+    const int mainCyc = (hasMainWeapon_ && mainWeapon_.cycle > 0) ? mainWeapon_.cycle : 78;
     pc->invincible = false;
-    pc->cycle = 78;
-    pc->originCycle = 78;
+    pc->cycle = mainCyc;
+    pc->originCycle = mainCyc;
+    pc->attackTimer = 0;
+    pc->animIndex = 0.0f;
+    pc->state = CardState::Idle;
 
     deployed_ = true;
     deployArmed_ = false;
@@ -1029,9 +1262,13 @@ void BattlePlayerSystem::Step(BattleWorld& world, const InputState& input) {
     if (world.GetOutcome() == BattleOutcome::InProgress) {
         if (input.leftPressed) {
             for (size_t i = 0; i < activeGemIndices_.size(); ++i) {
+                const size_t mainIdx = activeGemIndices_[i];
+                const int slotIdx = (mainIdx < mainGems_.size() && mainGems_[mainIdx].hudSlot >= 0)
+                                        ? mainGems_[mainIdx].hudSlot
+                                        : static_cast<int>(i);
                 const float cx = static_cast<float>(kActiveGemAnchorX);
                 const float cy = static_cast<float>(kActiveGemAnchorY) +
-                                 static_cast<float>(i) * static_cast<float>(kActiveGemStepY);
+                                 static_cast<float>(slotIdx) * static_cast<float>(kActiveGemStepY);
                 if (input.mouseX >= cx - 40.0f && input.mouseX <= cx + 40.0f &&
                     input.mouseY >= cy - 40.0f && input.mouseY <= cy + 40.0f) {
                     AttemptTriggerActiveGem(world, i);
@@ -1143,16 +1380,30 @@ bool BattlePlayerSystem::ExecuteActiveGem(BattleWorld& world, size_t idx) {
                     BombHitEnemy(world, *e, 900.0f);
                 }
             }
-            SpriteFx fx{};
-            fx.sprite = "spr_laser_gem_effect";
-            fx.x = kGridOffsetX - 150.0f;
-            fx.y = world.GridToWorld(0, r).y + 35.0f;
-            fx.startTick = now;
-            fx.duration = 90;
-            fx.scale = 1.8f;
-            fx.moveVX = 15.0f;
-            fx.depth = -500.0f;
-            AddSpriteFx(std::move(fx));
+            const float spawnX = world.GridToWorld(-1, r).x;
+            const float spawnY = world.GridToWorld(0, r).y + 35.0f;
+            SpriteFx spawnFx{};
+            spawnFx.sprite = "spr_laser_gem_spawn";
+            spawnFx.x = spawnX;
+            spawnFx.y = spawnY;
+            spawnFx.startTick = now;
+            spawnFx.delayTicks = 0;
+            spawnFx.duration = 100;
+            spawnFx.scale = 1.8f;
+            spawnFx.depth = -500.0f;
+            AddSpriteFx(std::move(spawnFx));
+
+            SpriteFx beamFx{};
+            beamFx.sprite = "spr_laser_gem_effect";
+            beamFx.x = spawnX - 150.0f;
+            beamFx.y = spawnY - 75.0f;
+            beamFx.startTick = now;
+            beamFx.delayTicks = 70;
+            beamFx.duration = 100;
+            beamFx.scale = 1.8f;
+            beamFx.moveVX = 15.0f;
+            beamFx.depth = -500.0f;
+            AddSpriteFx(std::move(beamFx));
         }
         BattleEventBus::Instance().EmitSfx("snd_button", 0.7f);
     } else if (id == "bomb_gem") {
@@ -1181,16 +1432,22 @@ bool BattlePlayerSystem::ExecuteActiveGem(BattleWorld& world, size_t idx) {
                     }
                 }
             }
+            // Falling bomb shell (11 frames * 5 = 55 ticks; triggers FvmGameApp camera shake)
+            // followed by explosion blast (7 frames * 5 = 35 ticks).
+            BattleEventBus::Instance().EmitVfx(
+                "spr_bomb_gem_effect", pos.x, pos.y + 30.0f, 1.8f, 55);
             SpriteFx fx{};
             fx.sprite = "spr_bomb_gem_explode";
             fx.x = pos.x;
             fx.y = pos.y + 30.0f;
             fx.startTick = now;
-            fx.duration = 40;
+            fx.delayTicks = 55;
+            fx.duration = 35;
             fx.scale = 1.8f;
             fx.depth = -500.0f;
             AddSpriteFx(std::move(fx));
         }
+        BattleEventBus::Instance().EmitSfx("snd_button", 0.7f);
         BattleEventBus::Instance().EmitSfx("snd_coke_bomb_explode", 0.8f);
     } else if (id == "cateye_gem") {
         const int range = std::max(1, PickInt(rt.def.range, lv, 1));
@@ -1202,9 +1459,13 @@ bool BattlePlayerSystem::ExecuteActiveGem(BattleWorld& world, size_t idx) {
         }
         BattleEventBus::Instance().EmitSfx("snd_button", 0.7f);
     } else if (id == "freeze_gem") {
+        int startRow = 0;
+        int count = 0;
+        ComputeGemRowSpan(pr, rows, 7, startRow, count);
         for (const auto& up : world.GetEnemies()) {
             EnemyBase* e = up.get();
             if (!e || !e->alive || e->hp <= 0.0f) continue;
+            if (e->gridRow < startRow || e->gridRow >= startRow + count) continue;
             if (e->frozenTimer < kFreezeDurationFrames) {
                 e->frozenTimer = kFreezeDurationFrames;
             }
@@ -1214,16 +1475,30 @@ bool BattlePlayerSystem::ExecuteActiveGem(BattleWorld& world, size_t idx) {
             }
             e->isSlowdown = true;
         }
-        for (int r = 0; r < rows; ++r) {
-            SpriteFx fx{};
-            fx.sprite = "spr_freeze_gem_spawn";
-            fx.x = kGridOffsetX - 40.0f;
-            fx.y = world.GridToWorld(0, r).y + 35.0f;
-            fx.startTick = now;
-            fx.duration = 120;
-            fx.scale = 1.8f;
-            fx.depth = -500.0f;
-            AddSpriteFx(std::move(fx));
+        for (int r = startRow; r < startRow + count; ++r) {
+            const float spawnX = world.GridToWorld(-1, r).x;
+            const float spawnY = world.GridToWorld(0, r).y + 35.0f;
+            SpriteFx spawnFx{};
+            spawnFx.sprite = "spr_freeze_gem_spawn";
+            spawnFx.x = spawnX;
+            spawnFx.y = spawnY;
+            spawnFx.startTick = now;
+            spawnFx.delayTicks = 0;
+            spawnFx.duration = 120;
+            spawnFx.scale = 1.8f;
+            spawnFx.depth = -500.0f;
+            AddSpriteFx(std::move(spawnFx));
+
+            SpriteFx waveFx{};
+            waveFx.sprite = "spr_freeze_gem_effect";
+            waveFx.x = spawnX - 50.0f;
+            waveFx.y = spawnY - 75.0f;
+            waveFx.startTick = now;
+            waveFx.delayTicks = 70;
+            waveFx.duration = 100;
+            waveFx.scale = 1.8f;
+            waveFx.depth = -500.0f;
+            AddSpriteFx(std::move(waveFx));
         }
         BattleEventBus::Instance().EmitSfx("snd_button", 0.7f);
     } else if (id == "starlight_gem") {
@@ -1261,7 +1536,16 @@ bool BattlePlayerSystem::ExecuteActiveGem(BattleWorld& world, size_t idx) {
                 const float dx = e->x - hx;
                 const float dy = e->y - hy;
                 if (std::hypot(dx, dy) < 80.0f) {
-                    e->OnTakeDamage(world, 900.0f, DamageType::TrueDamage);
+                    // Upstream obj_starlight_gem_effect/Step_0.gml:22-31: ash-proof/boss enemies
+                    // take 900 damage; non-ash-proof mice are crushed immediately.
+                    if (e->isBoss || e->ashProof) {
+                        e->OnTakeDamage(world, 900.0f, DamageType::TrueDamage);
+                    } else {
+                        BattleEventBus::Instance().EmitVfx(
+                            "spr_mouse_ash_death", e->x, e->y + 14.0f, 1.6f, 90);
+                        SpriteAnimSystem::NotifyEnemyAshKilled(e->id);
+                        e->hp = 0.0f;
+                    }
                 }
             }
             world.SpawnFlame(hx, hy - 50.0f, hy, 25);
@@ -1287,7 +1571,7 @@ bool BattlePlayerSystem::ExecuteActiveGem(BattleWorld& world, size_t idx) {
             if (c->hp < c->maxHp) {
                 c->hp = c->maxHp;
                 BattleEventBus::Instance().EmitVfx(
-                    "spr_card_heal_effect", c->x, c->y + 30.0f, 1.6f, 18);
+                    "spr_card_heal_effect", c->x, c->y + 30.0f, 1.6f, 50);
             }
         }
         BattleEventBus::Instance().EmitSfx("snd_button", 0.7f);
@@ -1435,7 +1719,7 @@ void BattlePlayerSystem::TickGuardHeal(BattleWorld& world, const CardBase& playe
         if (c->hp < c->maxHp) {
             c->hp = std::min(c->maxHp, c->hp + kGuardHealPerSecond);
             BattleEventBus::Instance().EmitVfx(
-                "spr_card_heal_effect", c->x, c->y + 30.0f, 1.6f, 18);
+                "spr_card_heal_effect", c->x, c->y + 30.0f, 1.6f, 50);
         }
     }
 }
@@ -1448,7 +1732,7 @@ void BattlePlayerSystem::TickHolyGem(BattleWorld& world) {
         if (c->hp < c->maxHp) {
             c->hp = c->maxHp;
             BattleEventBus::Instance().EmitVfx(
-                "spr_card_heal_effect", c->x, c->y + 30.0f, 1.6f, 18);
+                "spr_card_heal_effect", c->x, c->y + 30.0f, 1.6f, 50);
         }
     }
     --holyTimer_;
@@ -1465,24 +1749,7 @@ float BattlePlayerSystem::MainWeaponDamage() const {
 
 bool BattlePlayerSystem::MainWeaponHasTarget(const BattleWorld& world, const CardBase& player) const {
     if (!hasMainWeapon_) return false;
-    const int cols = world.GetCols();
-    const int row = player.gridRow;
-    const int col = player.gridCol;
-    if (mainWeapon_.id == "poseidon_dart_gun") {
-        for (const auto& up : world.GetEnemies()) {
-            const EnemyBase* e = up.get();
-            if (e && e->alive && e->hp > 0.0f && e->y > 0.0f) return true;
-        }
-        return false;
-    }
-    const int rowReach = (mainWeapon_.id == "steel_claw_gun") ? 1 : 0;
-    for (const auto& up : world.GetEnemies()) {
-        const EnemyBase* e = up.get();
-        if (!e || !e->alive || e->hp <= 0.0f) continue;
-        if (e->gridCol < col || e->gridCol > cols + 1) continue;
-        if (std::abs(e->gridRow - row) <= rowReach) return true;
-    }
-    return false;
+    return WeaponHasTargetOnField(world, mainWeapon_.id, player.gridCol, player.gridRow);
 }
 
 void BattlePlayerSystem::FireMainWeapon(BattleWorld& world, const CardBase& player) {
@@ -1490,15 +1757,21 @@ void BattlePlayerSystem::FireMainWeapon(BattleWorld& world, const CardBase& play
     const std::string& id = mainWeapon_.id;
     const float dmg = MainWeaponDamage();
     const int row = player.gridRow;
-    const float px = player.x;
     const float rowY = player.y;
+    // Upstream Mouse_53.gml:35 spawns main_weapon_inst at (playerDrawX - 10, playerDrawY - 100);
+    // obj_ice_gun/Create_0.gml:18 applies an extra y -= 10.
+    // Since playerDrawY = player.y + kPlayerFootOffsetY (22), weaponY = player.y - 78 (-88 for ice_gun),
+    // so Other_11.gml's (x + 40, y + 50) resolves to (player.x + 30, player.y - 28), which stays
+    // inside row's WorldToGrid band [player.y - 58, player.y + 58) for brazier ignition!
+    const float weaponX = player.x - 10.0f;
+    const float weaponY = (player.y + kPlayerFootOffsetY) - 100.0f - (id == "ice_gun" ? 10.0f : 0.0f);
     const int rows = world.GetRows();
     const int cols = world.GetCols();
 
-    auto spawnStraight = [&](const char* bulletId, float sx, float damage,
+    auto spawnStraight = [&](const char* bulletId, float sx, float sy, float damage,
                              DamageType type, const char* sprite) {
         PlayerStraightBullet* b = SpawnTypedBullet<PlayerStraightBullet>(
-            world, bulletId, sx, rowY, row, damage, type);
+            world, bulletId, sx, sy, row, damage, type);
         if (b) {
             b->spriteName = sprite;
             b->moveSpeed = 8.0f;
@@ -1507,9 +1780,9 @@ void BattlePlayerSystem::FireMainWeapon(BattleWorld& world, const CardBase& play
             b->damageType = type;
         }
     };
-    auto spawnIce = [&](float sx, float damage) {
+    auto spawnIce = [&](float sx, float sy, float damage) {
         PlayerIceBullet* b = SpawnTypedBullet<PlayerIceBullet>(
-            world, "obj_icegun_bullet", sx, rowY, row, damage, DamageType::Ice);
+            world, "obj_icegun_bullet", sx, sy, row, damage, DamageType::Ice);
         if (b) {
             b->spriteName = "spr_icegun_bullet";
             b->moveSpeed = 8.0f;
@@ -1517,9 +1790,9 @@ void BattlePlayerSystem::FireMainWeapon(BattleWorld& world, const CardBase& play
             b->vy = 0.0f;
         }
     };
-    auto spawnPipe = [&](float sx, float speed, int targetRow) {
+    auto spawnPipe = [&](float sx, float sy, float speed, int targetRow) {
         PlayerWaterPipeBullet* b = SpawnTypedBullet<PlayerWaterPipeBullet>(
-            world, "obj_waterpipe_bullet", sx, rowY, row, dmg, DamageType::Normal);
+            world, "obj_waterpipe_bullet", sx, sy, row, dmg, DamageType::Normal);
         if (b) {
             b->spriteName = "spr_waterpipe_bullet";
             b->moveSpeed = speed;
@@ -1527,24 +1800,25 @@ void BattlePlayerSystem::FireMainWeapon(BattleWorld& world, const CardBase& play
             b->vy = 0.0f;
             if (targetRow >= 0 && targetRow != row) {
                 b->targetRow = targetRow;
-                b->targetY = world.GridToWorld(0, targetRow).y;
+                b->targetY = world.GridToWorld(0, targetRow).y - 28.0f;
             } else {
                 b->targetRow = -1;
             }
+            const float initRot = (speed < 0.0f) ? 3.14159265f : 0.0f;
+            SpriteAnimSystem::SetBulletVisualTransform(b->id, initRot, kBulletScale16, kBulletScale16);
         }
     };
     auto findNearestAhead = [&]() -> EnemyBase* {
         EnemyBase* best = nullptr;
         for (const auto& up : world.GetEnemies()) {
             EnemyBase* e = up.get();
-            if (!e || !e->alive || e->hp <= 0.0f) continue;
-            if (e->gridRow != row) continue;
+            if (!e || e->gridRow != row || !CanWeaponTargetThrow(*e)) continue;
             if (e->gridCol < player.gridCol || e->gridCol > cols + 1) continue;
             if (!best || e->gridCol < best->gridCol) best = e;
         }
         return best;
     };
-    auto spawnIceEgg = [&](float sx) {
+    auto spawnIceEgg = [&](float sx, float sy) {
         EnemyBase* target = findNearestAhead();
         float tx = sx + 4.5f * kGridCellSizeX;
         float flight = 45.0f;
@@ -1556,26 +1830,31 @@ void BattlePlayerSystem::FireMainWeapon(BattleWorld& world, const CardBase& play
             tx = pred;
         }
         PlayerIceEggBullet* b = SpawnTypedBullet<PlayerIceEggBullet>(
-            world, "obj_iceeggboilerpult_bullet", sx, rowY, row, dmg, DamageType::Ice);
+            world, "obj_iceeggboilerpult_bullet", sx, sy, row, dmg, DamageType::Lobbed);
         if (b) {
             b->spriteName = "spr_iceeggboilerpult_bullet";
-            b->Init(sx, rowY, tx, rowY, flight);
+            b->Init(sx, sy, tx, rowY + kPlayerFootOffsetY, flight);
         }
     };
 
     if (id == "long_bao_gun") {
-        spawnStraight("obj_xiaolongbao_bullet", px + 40.0f, dmg, DamageType::Normal,
-                      "spr_xiaolongbao_bullet");
+        // objects/obj_long_bao_gun/Other_11.gml: (x + 40, y + 50)
+        spawnStraight("obj_xiaolongbao_bullet", weaponX + 40.0f, weaponY + 50.0f, dmg,
+                      DamageType::Normal, "spr_xiaolongbao_bullet");
     } else if (id == "star_gun") {
-        spawnStraight("obj_xiaolongbao_bullet", px + 40.0f, dmg, DamageType::Normal,
-                      "spr_stargun_bullet");
-        spawnStraight("obj_xiaolongbao_bullet", px + 80.0f, dmg, DamageType::Normal,
-                      "spr_stargun_bullet");
+        // objects/obj_star_gun/Other_11.gml: (x + 40, y + 50) & (x + 80, y + 50)
+        spawnStraight("obj_xiaolongbao_bullet", weaponX + 40.0f, weaponY + 50.0f, dmg,
+                      DamageType::Normal, "spr_stargun_bullet");
+        spawnStraight("obj_xiaolongbao_bullet", weaponX + 80.0f, weaponY + 50.0f, dmg,
+                      DamageType::Normal, "spr_stargun_bullet");
     } else if (id == "ice_gun") {
-        spawnIce(px + 40.0f, dmg);
+        // objects/obj_ice_gun/Other_11.gml: (x + 40, y + 50)
+        spawnIce(weaponX + 40.0f, weaponY + 50.0f, dmg);
     } else if (id == "cat_gun") {
+        // objects/obj_cat_gun/Other_11.gml: (x + 40, y + 50)
         PlayerCatBullet* b = SpawnTypedBullet<PlayerCatBullet>(
-            world, "obj_catgun_bullet", px + 40.0f, rowY, row, 0.0f, DamageType::Normal);
+            world, "obj_catgun_bullet", weaponX + 40.0f, weaponY + 50.0f,
+            row, 0.0f, DamageType::Normal);
         if (b) {
             b->spriteName = "spr_catgun_bullet";
             b->moveSpeed = 8.0f;
@@ -1583,49 +1862,61 @@ void BattlePlayerSystem::FireMainWeapon(BattleWorld& world, const CardBase& play
             b->vy = 0.0f;
         }
     } else if (id == "mighty_gun") {
-        spawnStraight("obj_mightygun_bullet", px, dmg, DamageType::Normal,
+        // objects/obj_mighty_gun/Other_11.gml: (x + 40 / 80 / 120 / 0, y + 50)
+        const float my = weaponY + 50.0f;
+        spawnStraight("obj_mightygun_bullet", weaponX + 40.0f, my, dmg, DamageType::Normal,
                       "spr_mightygun_bullet");
-        spawnStraight("obj_mightygun_bullet", px + 40.0f, dmg, DamageType::Normal,
+        spawnStraight("obj_mightygun_bullet", weaponX + 80.0f, my, dmg, DamageType::Normal,
                       "spr_mightygun_bullet");
-        spawnStraight("obj_mightygun_bullet", px + 80.0f, dmg, DamageType::Normal,
+        spawnStraight("obj_mightygun_bullet", weaponX + 120.0f, my, dmg, DamageType::Normal,
                       "spr_mightygun_bullet");
-        spawnStraight("obj_mightygun_bullet", px + 120.0f, dmg, DamageType::Normal,
+        spawnStraight("obj_mightygun_bullet", weaponX, my, dmg, DamageType::Normal,
                       "spr_mightygun_bullet");
     } else if (id == "steel_claw_gun") {
-        spawnPipe(px + 50.0f, 8.0f, -1);
+        // objects/obj_steel_claw_gun/Other_11.gml: middle_y = y + 50, x + 60 (boundary row x -= 20)
+        const float middleY = weaponY + 50.0f;
+        spawnPipe(weaponX + 60.0f, middleY, 8.0f, -1);
         if (row - 1 >= 0) {
-            spawnPipe(px + 50.0f, 8.0f, row - 1);
+            spawnPipe(weaponX + 60.0f, middleY, 8.0f, row - 1);
         } else {
-            spawnPipe(px + 30.0f, 8.0f, -1);
+            spawnPipe(weaponX + 40.0f, middleY, 8.0f, -1);
         }
         if (row + 1 < rows) {
-            spawnPipe(px + 50.0f, 8.0f, row + 1);
+            spawnPipe(weaponX + 60.0f, middleY, 8.0f, row + 1);
         } else {
-            spawnPipe(px + 30.0f, 8.0f, -1);
+            spawnPipe(weaponX + 40.0f, middleY, 8.0f, -1);
         }
         BattleEventBus::Instance().EmitSfx("snd_shot", 0.6f);
     } else if (id == "bubble_gun") {
+        // objects/obj_bubble_gun/Other_11.gml: (x + 50, y + 50), snd_coffee_pot_attack
+        const float bx = weaponX + 50.0f;
+        const float by = weaponY + 50.0f;
         PlayerBubbleBullet* b = SpawnTypedBullet<PlayerBubbleBullet>(
-            world, "obj_coffeepot_bullet", px + 50.0f, rowY, row, dmg, DamageType::Pierce);
+            world, "obj_coffeepot_bullet", bx, by, row, dmg, DamageType::Pierce);
         if (b) {
             b->spriteName = "spr_coffeepot_bullet";
-            b->startX = px + 50.0f;
-            b->rangePx = kBubbleRangeCells * kGridCellSizeX;
+            b->startX = bx;
+            b->rangePx = kBubbleRangePx;
         }
         BattleEventBus::Instance().EmitSfx("snd_coffee_pot_attack", 0.6f);
     } else if (id == "double_water_gun") {
-        spawnPipe(px + 40.0f, 8.0f, -1);
-        spawnPipe(px - 40.0f, -8.0f, -1);
-        spawnPipe(px - 80.0f, -8.0f, -1);
+        // objects/obj_double_water_gun/Other_11.gml:
+        // forward (x + 40, y + 70, +8), backward (x - 80, y + 60, -8) & (x - 40, y + 60, -8), snd_shot
+        spawnPipe(weaponX + 40.0f, weaponY + 70.0f, 8.0f, -1);
+        spawnPipe(weaponX - 80.0f, weaponY + 60.0f, -8.0f, -1);
+        spawnPipe(weaponX - 40.0f, weaponY + 60.0f, -8.0f, -1);
         BattleEventBus::Instance().EmitSfx("snd_shot", 0.6f);
     } else if (id == "ice_spoon_crossbow") {
-        spawnIceEgg(px);
+        // objects/obj_ice_spoon_crossbow/Other_11.gml: (x, y + 40), snd_throw
+        spawnIceEgg(weaponX, weaponY + 40.0f);
         BattleEventBus::Instance().EmitSfx("snd_throw", 0.6f);
     } else if (id == "poseidon_dart_gun") {
+        // objects/obj_poseidon_dart_gun/Other_11.gml: (x + 40, y + 50) & (x + 80, y + 50)
+        const float dy = weaponY + 50.0f;
         for (int i = 0; i < 2; ++i) {
-            const float sx = px + 40.0f + static_cast<float>(i) * 40.0f;
+            const float sx = weaponX + 40.0f + static_cast<float>(i) * 40.0f;
             PlayerHomingDartBullet* b = SpawnTypedBullet<PlayerHomingDartBullet>(
-                world, "obj_takoyaki_bullet", sx, rowY, row, dmg, DamageType::Normal);
+                world, "obj_takoyaki_bullet", sx, dy, row, dmg, DamageType::Normal);
             if (b) {
                 b->spriteName = "spr_dart_bullet";
                 b->moveSpeed = 10.0f;
@@ -1634,13 +1925,15 @@ void BattlePlayerSystem::FireMainWeapon(BattleWorld& world, const CardBase& play
             }
         }
     } else if (id == "ice_mighty_gun") {
-        spawnIce(px, dmg);
-        spawnIce(px + 40.0f, dmg);
-        spawnIce(px + 80.0f, dmg);
-        spawnIce(px + 120.0f, dmg);
+        // objects/obj_ice_mighty_gun/Other_11.gml: (x + 40 / 80 / 120 / 0, y + 50)
+        const float my = weaponY + 50.0f;
+        spawnIce(weaponX + 40.0f, my, dmg);
+        spawnIce(weaponX + 80.0f, my, dmg);
+        spawnIce(weaponX + 120.0f, my, dmg);
+        spawnIce(weaponX, my, dmg);
     } else if (id == "double_ice_crossbow") {
-        spawnIceEgg(px);
-        spawnIceEgg(px + 40.0f);
+        // objects/obj_double_ice_crossbow/Other_11.gml: (x, y + 40), snd_throw
+        spawnIceEgg(weaponX, weaponY + 40.0f);
         BattleEventBus::Instance().EmitSfx("snd_throw", 0.6f);
     }
 }
@@ -1662,18 +1955,51 @@ float BattlePlayerSystem::SuperWeaponDamage() const {
     return superWeapon_.atk;
 }
 
-void BattlePlayerSystem::TickMainWeapon(BattleWorld& world, const CardBase& player) {
-    if (!hasMainWeapon_) return;
-    if (!MainWeaponHasTarget(world, player)) {
-        mainAttackTimer_ = 0;
+void BattlePlayerSystem::TickMainWeapon(BattleWorld& world, CardBase& player) {
+    const int baseCyc = (hasMainWeapon_ && mainWeapon_.cycle > 0) ? mainWeapon_.cycle : 78;
+    const int slowMul = player.isSlowdown ? 2 : 1;
+    const int effCycle = std::max(1, baseCyc * slowMul);
+    player.originCycle = baseCyc;
+    player.cycle = effCycle;
+
+    if (player.isFrozen || player.isMedusaStatue || player.state == CardState::Sleep) {
         return;
     }
-    ++mainAttackTimer_;
-    const int cyc = std::max(1, mainWeapon_.cycle);
-    if (mainAttackTimer_ >= cyc) {
+
+    // Even when no main weapon is equipped, upstream obj_player_character/Step_0.gml:68-86
+    // checks for an enemy ahead in lane and transitions body state to CARD_STATE.ATTACK.
+    const std::string& targetWeaponId = hasMainWeapon_ ? mainWeapon_.id : std::string();
+    if (!WeaponHasTargetOnField(world, targetWeaponId, player.gridCol, player.gridRow)) {
         mainAttackTimer_ = 0;
+        player.attackTimer = 0;
+        player.state = CardState::Idle;
+        return;
+    }
+
+    const int windup = std::min(effCycle, kWeaponAttackWindupFrames * slowMul);
+    ++mainAttackTimer_;
+    player.attackTimer = mainAttackTimer_;
+
+    // Upstream obj_double_ice_crossbow/Step_0.gml:68-74 fires 1st ice egg at cycle - 10
+    // during windup and 2nd ice egg at cycle completion.
+    if (hasMainWeapon_ && mainWeapon_.id == "double_ice_crossbow" &&
+        effCycle > 10 * slowMul && mainAttackTimer_ == effCycle - 10 * slowMul) {
         FireMainWeapon(world, player);
         usedWeaponsOrGems_ = true;
+    }
+
+    if (mainAttackTimer_ >= effCycle) {
+        mainAttackTimer_ = 0;
+        player.attackTimer = 0;
+        player.state = CardState::Idle;
+        if (hasMainWeapon_) {
+            FireMainWeapon(world, player);
+            usedWeaponsOrGems_ = true;
+        }
+    } else if (mainAttackTimer_ >= effCycle - windup) {
+        player.state = CardState::Attack;
+    } else {
+        player.state = CardState::Idle;
     }
 }
 
@@ -1717,7 +2043,7 @@ void BattlePlayerSystem::FireSuperWeapon(BattleWorld& world, const CardBase& pla
             if (b) {
                 b->spriteName = "spr_mightygun_bullet";
                 b->targetX = target.x;
-                b->targetY = target.y;
+                b->targetY = target.y + kPlayerFootOffsetY;
                 b->row = row;
                 b->damage = dmg;
                 b->moveSpeed = 20.0f;
@@ -1728,15 +2054,19 @@ void BattlePlayerSystem::FireSuperWeapon(BattleWorld& world, const CardBase& pla
             }
         }
     } else if (id == "rotating_water_gun") {
+        // Upstream Mouse_53.gml:60 spawns obj_rotating_water_gun at (playerDrawX - 10, playerDrawY - 100);
+        // Other_11.gml spawns spr_rotating_water_gun_bullet at (x, y + 45) with _range = 320, _row_range = 2.
+        const float weaponX = player.x - 10.0f;
+        const float weaponY = (player.y + kPlayerFootOffsetY) - 100.0f;
         PlayerRotatingWaterBullet* visual = SpawnTypedBullet<PlayerRotatingWaterBullet>(
-            world, "obj_rotating_water_gun_bullet", player.x, player.y + 45.0f,
+            world, "obj_rotating_water_gun_bullet", weaponX, weaponY + 45.0f,
             row, 0.0f, DamageType::Normal);
         (void)visual;
         for (const auto& up : world.GetEnemies()) {
             EnemyBase* e = up.get();
             if (!e || !e->alive || e->hp <= 0.0f) continue;
             if (std::abs(e->gridRow - row) > 2) continue;
-            if (std::abs(e->gridCol - player.gridCol) > 2) continue;
+            if (std::fabs(e->x - weaponX) >= 320.0f) continue;
             e->OnTakeDamage(world, dmg, DamageType::TrueDamage);
             if (hasIceGem_ && e->alive && e->hp > 0.0f) {
                 if (e->iceTimer < iceSlowFrames_) {
@@ -1755,7 +2085,9 @@ void BattlePlayerSystem::PruneVisuals(const BattleWorld& world) {
         std::remove_if(spriteFx_.begin(), spriteFx_.end(),
                        [now](const SpriteFx& fx) {
                            const uint64_t age = now >= fx.startTick ? now - fx.startTick : 0;
-                           return age > static_cast<uint64_t>(fx.duration);
+                           const uint64_t total = static_cast<uint64_t>(
+                               std::max(0, fx.delayTicks) + std::max(0, fx.duration));
+                           return age > total;
                        }),
         spriteFx_.end());
     banners_.erase(
@@ -1773,25 +2105,94 @@ void BattlePlayerSystem::Render(
     TextAtlasCache* text,
     const BattleWorld& world,
     const InputState& lastInput,
-    uint64_t tick
+    uint64_t tick,
+    float camShakeX,
+    float camShakeY,
+    float interpPlayerX,
+    float interpPlayerY
 ) const {
     (void)tick;
-    (void)lastInput;
     const uint64_t now = world.GetBattleTick();
 
-    // Transient gem effects (laser beams, bomb blasts, starlight strikes, freeze/slowdown).
+    // Deployed protagonist handheld main weapon (1:1 upstream Mouse_53.gml:35 & obj_*_gun).
+    // Note: obj_player_shield, obj_howitzer, obj_enhanced_howitzer, obj_rotating_water_gun all set
+    // image_alpha = 0 in Create_0.gml (pure invisible controllers), and water cells spawn a free
+    // wooden_plate on Base layer in DeployAt, so no shield/super icons or extra ripples are drawn.
+    if (deployed_ && hasMainWeapon_) {
+        const CardBase* player = nullptr;
+        for (const auto& up : world.GetCards()) {
+            if (up && up->id == playerCardId_) {
+                player = up.get();
+                break;
+            }
+        }
+        if (player && player->alive && player->hp > 0.0f && !player->isMedusaStatue) {
+            const float pDepth = 200.0f - static_cast<float>(player->gridRow) * 20.0f;
+            const bool hasInterp = (interpPlayerX > -9000.0f && interpPlayerY > -9000.0f);
+            const float playerDrawX = (hasInterp ? interpPlayerX : player->x) + camShakeX;
+            const float playerDrawY =
+                (hasInterp ? interpPlayerY : (player->y + kPlayerFootOffsetY)) + camShakeY;
+            const float pAlpha = std::clamp(player->drawAlpha, 0.0f, 1.0f);
+            const ColorRGBA pTint = player->isSlowdown
+                ? ColorRGBA{0.65f, 0.85f, 1.0f, pAlpha}
+                : ColorRGBA{1.0f, 1.0f, 1.0f, pAlpha};
+
+            const std::string mainSpr = ResolveMainWeaponBattleSprite(mainWeapon_);
+            // 100% locked to protagonist SpriteAnimSystem frame (0..7 Idle, 8..13 Attack;
+            // automatically freezes when frozen and doubles frame hold when slowed).
+            int wFrame = std::clamp(static_cast<int>(player->animIndex), 0, 13);
+            // Upstream Mouse_53.gml:35 creates main_weapon_inst at (x - 10, y - 100, depth - 1);
+            // 11 main weapons use image_xscale = image_yscale = 1.6 in Create_0.gml, while
+            // obj_ice_gun/Create_0.gml:1,2,18 explicitly sets 1.8x and y -= 10.
+            const bool isIceGun = (mainWeapon_.id == "ice_gun");
+            const float weaponScale = isIceGun ? 1.8f : 1.6f;
+            const float weaponDrawX = playerDrawX - 10.0f;
+            const float weaponDrawY = playerDrawY - (isIceGun ? 110.0f : 100.0f);
+
+            if (sprites && !mainSpr.empty()) {
+                if (const SpriteMeta* sm = sprites->FindSprite(mainSpr)) {
+                    if (!sm->frames.empty()) {
+                        wFrame = std::clamp(wFrame, 0, static_cast<int>(sm->frames.size()) - 1);
+                    }
+                }
+                sprites->DrawSprite(mainSpr, wFrame, weaponDrawX, weaponDrawY,
+                                    weaponScale, weaponScale, 0.0f, pTint, pDepth - 1.0f);
+            } else if (renderer) {
+                SpriteDrawCmd fb{};
+                fb.x = weaponDrawX + 18.0f;
+                fb.y = weaponDrawY + 42.0f;
+                fb.w = 34.0f;
+                fb.h = 16.0f;
+                fb.color = ColorRGBA::FromU32(0xFFD27DFFu);
+                fb.depth = pDepth - 1.0f;
+                renderer->Submit(fb);
+            }
+        }
+    }
+
+    // Transient gem effects (laser cannons/beams, bomb blasts, starlight strikes, freeze/slowdown).
     if (sprites) {
         for (const auto& fx : spriteFx_) {
-            const uint64_t age = now >= fx.startTick ? now - fx.startTick : 0;
+            const uint64_t rawAge = now >= fx.startTick ? now - fx.startTick : 0;
+            const uint64_t delay = static_cast<uint64_t>(std::max(0, fx.delayTicks));
+            if (rawAge < delay) continue;
+            const uint64_t age = rawAge - delay;
             if (age > static_cast<uint64_t>(fx.duration)) continue;
             int frame = 0;
             if (const SpriteMeta* meta = sprites->FindSprite(fx.sprite)) {
                 if (!meta->frames.empty()) {
                     const int n = static_cast<int>(meta->frames.size());
-                    const int rawFrame = static_cast<int>(
-                        age * static_cast<uint64_t>(n) /
-                        static_cast<uint64_t>(std::max(1, fx.duration)));
-                    frame = std::min(n - 1, rawFrame);
+                    if (fx.sprite == "spr_laser_gem_effect" && n >= 12) {
+                        // obj_laser_gem_effect/Step_0.gml:9-13: frames 0..4 intro, 5..11 loop.
+                        const int step = static_cast<int>(age / 5u);
+                        frame = (step < 5) ? step : (5 + (step % 7));
+                    } else {
+                        const int rawFrame = static_cast<int>(
+                            age * static_cast<uint64_t>(n) /
+                            static_cast<uint64_t>(std::max(1, fx.duration)));
+                        frame = std::min(n - 1, rawFrame);
+                    }
+                    frame = std::clamp(frame, 0, n - 1);
                 }
             }
             const float fxp = fx.x + fx.moveVX * static_cast<float>(age);
@@ -1845,10 +2246,13 @@ void BattlePlayerSystem::Render(
         }
     }
 
-    // Active gem HUD buttons (left side anchors x=390, y=213+idx*80).
+    // Main-weapon HUD gem buttons (active gems + auto flame_recover_gem at x=390, y=213+idx*80,
+    // matching objects/obj_player_character/Mouse_53.gml:41-45 & obj_flamerecover_gem/Draw_0.gml).
     if (deployed_) {
-        for (size_t i = 0; i < activeGemIndices_.size(); ++i) {
-            const size_t mainIdx = activeGemIndices_[i];
+        const GemRuntime* hoveredGem = nullptr;
+        float hoveredCy = 0.0f;
+        for (size_t i = 0; i < hudGemIndices_.size(); ++i) {
+            const size_t mainIdx = hudGemIndices_[i];
             if (mainIdx >= mainGems_.size()) continue;
             const GemRuntime& rt = mainGems_[mainIdx];
             const float cx = static_cast<float>(kActiveGemAnchorX);
@@ -1897,11 +2301,59 @@ void BattlePlayerSystem::Render(
                 }
             }
 
-            if (text && i < 3) {
+            if (text && rt.activeOrdinal >= 0 && rt.activeOrdinal < 3) {
                 static const char* const kHotkeys[3] = {"Z", "X", "C"};
-                text->DrawTextStyled(kHotkeys[i], cx - 26.0f, cy + 28.0f, 16.0,
+                text->DrawTextStyled(kHotkeys[rt.activeOrdinal], cx - 26.0f, cy + 28.0f, 16.0,
                                      0xFFFFF4C8u, 40.0, TextStyleSpec::Button(true),
                                      -503.0f, true, true);
+            }
+
+            if (!lastInput.lastWasTouch &&
+                lastInput.mouseX >= cx - 32.0f && lastInput.mouseX <= cx + 32.0f &&
+                lastInput.mouseY >= cy - 32.0f && lastInput.mouseY <= cy + 32.0f) {
+                hoveredGem = &rt;
+                hoveredCy = cy;
+            }
+        }
+
+        if (hoveredGem && renderer && text) {
+            std::string tip = hoveredGem->def.description;
+            if (hoveredGem->def.id == "flame_recover_gem") {
+                if (!tip.empty()) tip += "\n";
+                tip += "自动使用";
+            } else if (hoveredGem->cooldownTimer > 0) {
+                if (!tip.empty()) tip += "\n";
+                tip += "正在冷却中";
+            }
+            if (!tip.empty()) {
+                const float boxX = static_cast<float>(kActiveGemAnchorX) + 40.0f;
+                const float boxW = 240.0f;
+                int lineCount = 1;
+                for (char ch : tip) {
+                    if (ch == '\n') ++lineCount;
+                }
+                const float boxH = std::max(56.0f, 26.0f + static_cast<float>(lineCount) * 22.0f);
+                SpriteDrawCmd border{};
+                border.x = boxX - 2.0f;
+                border.y = hoveredCy - boxH * 0.5f - 2.0f;
+                border.w = boxW + 4.0f;
+                border.h = boxH + 4.0f;
+                border.color = ColorRGBA::FromU32(0xFFF38CFFu);
+                border.depth = -510.0f;
+                renderer->Submit(border);
+
+                SpriteDrawCmd bg{};
+                bg.x = boxX;
+                bg.y = hoveredCy - boxH * 0.5f;
+                bg.w = boxW;
+                bg.h = boxH;
+                bg.color = ColorRGBA::FromU32(0x323250F2u);
+                bg.depth = -511.0f;
+                renderer->Submit(bg);
+
+                text->DrawTextStyled(tip, boxX + 10.0f, hoveredCy - boxH * 0.5f + 9.0f,
+                                     16.0, 0xFFFFF8E8u, boxW - 20.0f,
+                                     TextStyleSpec::Body(false), -512.0f);
             }
         }
     }

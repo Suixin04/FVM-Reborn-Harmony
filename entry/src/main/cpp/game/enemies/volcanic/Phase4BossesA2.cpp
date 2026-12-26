@@ -3,6 +3,7 @@
 #include "game/core/BattleEventBus.h"
 #include "game/core/BattleWorld.h"
 #include "game/core/BehaviorRegistry.h"
+#include "game/systems/SpriteAnimSystem.h"
 
 #include <algorithm>
 #include <cmath>
@@ -400,6 +401,7 @@ public:
 
 protected:
     struct BuzzWind {
+        uint32_t uid = 0u;
         float x = 0.0f;
         float y = 0.0f;
         float tx = 0.0f;
@@ -598,7 +600,7 @@ protected:
                         EraseCellCardsByBoss(world, eraseCol, dragRow_);
                         const WorldPos ep = world.GridToWorld(6 - jumpTimes_, dragRow_);
                         BattleEventBus::Instance().EmitVfx("spr_buzz_bullet_effect",
-                                                           ep.x, ep.y + 10.0f, 1.4f, 20);
+                                                           ep.x, ep.y + 10.0f, 1.4f, 60);
                         ++jumpTimes_;
                     }
                     x += xMove_;
@@ -644,7 +646,7 @@ protected:
                         const int r = ClampI(gc.row, 0, rows - 1);
                         const int c = ClampI(gc.col, 0, std::max(0, world.GetCols() - 1));
                         const WorldPos sp = world.GridToWorld(c, r);
-                        SpawnEnemyExact(world, "paratrooper_mouse", r, sp.x, sp.y + 33.0f);
+                        SpawnEnemyExact(world, "paratrooper_mouse", r, sp.x, sp.y);
                     }
                     x += xMove_;
                     y += yMove_;
@@ -687,6 +689,16 @@ protected:
             if (w.age > total || w.alpha <= 0.05f) {
                 winds_.erase(winds_.begin() + static_cast<long>(i));
             } else {
+                if (w.uid == 0u) w.uid = SpriteAnimSystem::AllocTransientProjectileKey();
+                TransientProjectileVisual vis{};
+                vis.trackKey = w.uid;
+                vis.spriteName = "spr_buzz_wind";
+                vis.frame = (w.age / 4) % 8;
+                vis.x = w.x;
+                vis.y = w.y;
+                vis.gridRow = w.row;
+                vis.alpha = w.alpha;
+                SpriteAnimSystem::SubmitTransientProjectile(vis);
                 ++i;
             }
         }
@@ -951,6 +963,7 @@ public:
 
 protected:
     struct JackFire {
+        uint32_t uid = 0u;
         float x = 0.0f;
         float y = 0.0f;
         float yMove = 0.0f;
@@ -1246,7 +1259,7 @@ protected:
             } else {
                 if (f.age >= 40) {
                     EnemyBase* mob = SpawnEnemyExact(world, "irritable_jack_fire_mouse",
-                                                     f.row, f.x, f.y);
+                                                     f.row, f.x, world.GridToWorld(0, f.row).y);
                     if (mob != nullptr && mob->enemyId == "irritable_jack_fire_mouse") {
                         mob->hp = 900.0f;
                         mob->maxHp = 900.0f;
@@ -1264,6 +1277,19 @@ protected:
                     continue;
                 }
             }
+            if (f.uid == 0u) f.uid = SpriteAnimSystem::AllocTransientProjectileKey();
+            TransientProjectileVisual vis{};
+            vis.trackKey = f.uid;
+            vis.spriteName = "spr_irritable_jack_fire_mouse_appear";
+            vis.frame = (f.phase == 0) ? 0
+                      : (f.phase == 1) ? ((f.age / 5) % 5)
+                                       : (5 + std::min(3, f.age / 5));
+            vis.x = f.x;
+            vis.y = f.y;
+            vis.gridRow = f.row;
+            vis.alpha = (f.phase == 0) ? std::clamp(static_cast<float>(f.age) * 0.1f, 0.1f, 1.0f)
+                                       : 1.0f;
+            SpriteAnimSystem::SubmitTransientProjectile(vis);
             ++i;
         }
     }
@@ -1349,6 +1375,7 @@ public:
 
 protected:
     struct LavaBall {
+        uint32_t uid = 0u;
         float x = 0.0f;
         float y = 0.0f;
         int col = 0;
@@ -1466,7 +1493,7 @@ protected:
         }
         auto emitLight = [](const char* sprite, float gc, float gr) {
             const WorldPos p = GridPosF(gc, gr);
-            BattleEventBus::Instance().EmitVfx(sprite, p.x, p.y - 50.0f, 1.8f, 26);
+            BattleEventBus::Instance().EmitVfx(sprite, p.x, p.y - 50.0f, 1.8f, 30);
         };
         if (spikeStyle_ == 0) {
             if (alive[0] && alive[2]) {
@@ -1543,7 +1570,7 @@ protected:
                     EraseCellCardsByBoss(world, gc.col, gc.row);
                     BattleEventBus::Instance().EmitSfx("snd_coke_bomb_explode", 0.85f);
                     BattleEventBus::Instance().EmitVfx("spr_coke_bomb_explode_1",
-                                                       x, y, 1.8f, 24);
+                                                       x, y, 1.8f, 35);
                 }
                 if (t >= 60) {
                     const int idx = skillCounter_ % 4;
@@ -1765,6 +1792,7 @@ protected:
         const int rows = std::max(1, world.GetRows());
         for (size_t i = 0; i < balls_.size();) {
             LavaBall& b = balls_[i];
+            if (b.uid == 0u) b.uid = SpriteAnimSystem::AllocTransientProjectileKey();
             if (b.phase == 0) {
                 b.y -= 15.0f;
                 if (b.y <= -200.0f) {
@@ -1773,6 +1801,14 @@ protected:
                     b.y = tp.y - 1200.0f;
                     b.phase = 1;
                 }
+                TransientProjectileVisual vis{};
+                vis.trackKey = b.uid;
+                vis.spriteName = "spr_vajra_lava";
+                vis.frame = (b.phase == 0) ? 0 : 1;
+                vis.x = b.x;
+                vis.y = b.y;
+                vis.gridRow = b.row;
+                SpriteAnimSystem::SubmitTransientProjectile(vis);
                 ++i;
             } else {
                 const WorldPos tp = world.GridToWorld(b.col, b.row);
@@ -1783,9 +1819,17 @@ protected:
                     pool.row = b.row;
                     pools_.push_back(pool);
                     BattleEventBus::Instance().EmitVfx("spr_vajra_lava_effect",
-                                                       tp.x, tp.y, 1.8f, 30);
+                                                       tp.x, tp.y + 18.0f, 1.8f, 30);
                     balls_.erase(balls_.begin() + static_cast<long>(i));
                 } else {
+                    TransientProjectileVisual vis{};
+                    vis.trackKey = b.uid;
+                    vis.spriteName = "spr_vajra_lava";
+                    vis.frame = 1;
+                    vis.x = b.x;
+                    vis.y = b.y;
+                    vis.gridRow = b.row;
+                    SpriteAnimSystem::SubmitTransientProjectile(vis);
                     ++i;
                 }
             }
@@ -1840,6 +1884,18 @@ protected:
             if (pool.age > 1800) {
                 pools_.erase(pools_.begin() + static_cast<long>(pi));
             } else {
+                const WorldPos pp = world.GridToWorld(c, r);
+                TransientProjectileVisual vis{};
+                vis.spriteName = "spr_vajra_lava_effect";
+                vis.frame = 0;
+                vis.x = pp.x;
+                vis.y = pp.y + 18.0f;
+                vis.gridRow = r;
+                vis.depthOffset = 14.0f;
+                vis.alpha = (pool.age > 1770)
+                                ? std::clamp(static_cast<float>(1800 - pool.age) / 30.0f, 0.05f, 1.0f)
+                                : 1.0f;
+                SpriteAnimSystem::SubmitTransientProjectile(vis);
                 ++pi;
             }
         }
@@ -2086,7 +2142,7 @@ protected:
                         const GridCoord gc = world.WorldToGrid(x, y);
                         ApplyColdJokeFreeze(world, gc.col - 1, gc.row);
                         BattleEventBus::Instance().EmitVfx("spr_xiaoming_ice",
-                                                           x - 120.0f, y - 30.0f, 1.8f, 26);
+                                                           x - 120.0f, y - 30.0f, 1.8f, 270);
                         BattleEventBus::Instance().EmitSfx("snd_mouse_frozen", 0.8f);
                     }
                     if (subTimer_ == 377) {
@@ -2117,7 +2173,7 @@ protected:
                         const GridCoord gc = world.WorldToGrid(x, y);
                         ApplyColdJokeFreeze(world, gc.col - 1, gc.row);
                         BattleEventBus::Instance().EmitVfx("spr_xiaoming_ice",
-                                                           x - 120.0f, y - 30.0f, 1.8f, 26);
+                                                           x - 120.0f, y - 30.0f, 1.8f, 270);
                         BattleEventBus::Instance().EmitSfx("snd_mouse_frozen", 0.8f);
                     }
                     if (subTimer_ == 269) {
@@ -2235,6 +2291,7 @@ public:
         moveSpeed = 0.0f;
         ashProof = true;
         specialAsh = true;
+        canUseLadder = false;
         feature = TargetFeature::Land;
         spriteName = "spr_angelababy_diamond";
     }
@@ -2247,22 +2304,77 @@ public:
         moveSpeed = 0.0f;
         ashProof = true;
         specialAsh = true;
+        canUseLadder = false;
         spriteName = "spr_angelababy_diamond";
         phase_ = 0;
         phaseTimer_ = 0;
         lifeTimer_ = 0;
+        terrainClaimed_ = false;
+        restored_ = false;
+        claimedCol_ = -1;
+        claimedRow_ = -1;
+        originalTerrain_ = TerrainType::Normal;
+        groundY_ = world.GridToWorld(0, ClampI(gridRow, 0, std::max(0, world.GetRows() - 1))).y + 15.0f;
         drawAlpha = 1.0f;
         state = EnemyState::Appear;
+    }
+
+    void RestoreTerrain(BattleWorld& world) {
+        if (terrainClaimed_ && !restored_) {
+            restored_ = true;
+            if (GridCell* cell = world.GetCellMutable(claimedCol_, claimedRow_)) {
+                if (cell->terrain == TerrainType::Blocked) {
+                    cell->terrain = originalTerrain_;
+                }
+            }
+        }
+    }
+
+    float OnTakeDamage(BattleWorld& world, float amount, DamageType type) override {
+        const float dealt = EnemyBase::OnTakeDamage(world, amount, type);
+        if (hp <= 0.0f) {
+            RestoreTerrain(world);
+        }
+        return dealt;
     }
 
     void OnStep(BattleWorld& world) override {
         if (!alive || world.IsPaused()) {
             return;
         }
+        frozenTimer = 0;
+        isFrozen = false;
+        stunTimer = 0;
+        isStun = false;
+        scareTimer = 0;
+        isScare = false;
+        if (state != EnemyState::Appear && phase_ == 0) {
+            phase_ = 1;
+            phaseTimer_ = 0;
+        }
+        if (!terrainClaimed_ && state != EnemyState::Appear) {
+            const GridCoord gc = world.WorldToGrid(x, y);
+            const int col = gc.valid ? gc.col : gridCol;
+            const int row = gc.valid ? gc.row : gridRow;
+            if (world.IsInsideGrid(col, row)) {
+                if (GridCell* cell = world.GetCellMutable(col, row)) {
+                    if (cell->terrain != TerrainType::Blocked) {
+                        originalTerrain_ = cell->terrain;
+                        cell->terrain = TerrainType::Blocked;
+                        claimedCol_ = col;
+                        claimedRow_ = row;
+                        terrainClaimed_ = true;
+                    }
+                }
+                gridCol = col;
+                gridRow = row;
+            }
+        }
         if (flashValue > 0.0f) {
             flashValue = std::max(0.0f, flashValue - 10.0f);
         }
         if (hp <= 0.0f) {
+            RestoreTerrain(world);
             alive = false;
             state = EnemyState::Dead;
             return;
@@ -2270,6 +2382,7 @@ public:
         ++lifeTimer_;
         ++phaseTimer_;
         if (lifeTimer_ >= 2400) {
+            RestoreTerrain(world);
             hp = 0.0f;
             alive = false;
             state = EnemyState::Dead;
@@ -2278,13 +2391,24 @@ public:
         if (phase_ == 0) {
             state = EnemyState::Appear;
             x -= 3.0f;
-            y += 15.0f;
+            y = std::min(y + 15.0f, groundY_);
             if (phaseTimer_ >= 10) {
                 const GridCoord gc = world.WorldToGrid(x, y);
                 gridCol = gc.col;
                 gridRow = gc.row;
                 if (world.IsInsideGrid(gc.col, gc.row)) {
                     EraseCellCardsByBoss(world, gc.col, gc.row);
+                    if (!terrainClaimed_) {
+                        if (GridCell* cell = world.GetCellMutable(gc.col, gc.row)) {
+                            if (cell->terrain != TerrainType::Blocked) {
+                                originalTerrain_ = cell->terrain;
+                                cell->terrain = TerrainType::Blocked;
+                                claimedCol_ = gc.col;
+                                claimedRow_ = gc.row;
+                                terrainClaimed_ = true;
+                            }
+                        }
+                    }
                 }
                 BattleEventBus::Instance().EmitSfx("snd_coke_bomb_explode", 0.8f);
                 phase_ = 1;
@@ -2297,15 +2421,27 @@ public:
                 phaseTimer_ = 0;
             }
             const GridCoord gc = world.WorldToGrid(x, y);
-            gridCol = gc.col;
-            gridRow = gc.row;
+            if (gc.valid) {
+                gridCol = gc.col;
+                gridRow = gc.row;
+            }
         }
+    }
+
+    void OnDie(BattleWorld& world) override {
+        RestoreTerrain(world);
     }
 
 private:
     int phase_ = 0;
     int phaseTimer_ = 0;
     int lifeTimer_ = 0;
+    float groundY_ = 0.0f;
+    int claimedCol_ = -1;
+    int claimedRow_ = -1;
+    TerrainType originalTerrain_ = TerrainType::Normal;
+    bool terrainClaimed_ = false;
+    bool restored_ = false;
 };
 
 // ============================================================================
@@ -2483,7 +2619,7 @@ protected:
                         stars_.push_back(s);
                         BattleEventBus::Instance().EmitVfx("spr_angelababy_star",
                                                            x - 250.0f, y - 150.0f,
-                                                           1.8f, 24);
+                                                           1.8f, 140);
                         BattleEventBus::Instance().EmitSfx("snd_mouse_wave_attack", 0.7f);
                     }
                     if (subTimer_ >= 59) {
@@ -2546,7 +2682,7 @@ protected:
                     targets_.push_back(w);
                     const WorldPos p = world.GridToWorld(cc.col, cc.row);
                     BattleEventBus::Instance().EmitVfx("spr_angelababy_target",
-                                                       p.x, p.y + 15.0f, 1.8f, 29);
+                                                       p.x, p.y + 15.0f, 1.8f, 50);
                     ++jumpTimes_;
                 }
                 if (t >= 229) {
@@ -2603,7 +2739,7 @@ protected:
                             summons_.push_back(s);
                             BattleEventBus::Instance().EmitVfx("spr_angelababy_summon",
                                                                x - 100.0f, y - 15.0f,
-                                                               1.8f, 60);
+                                                               1.8f, 110);
                             BattleEventBus::Instance().EmitSfx("snd_card_lift", 0.75f);
                         }
                         if (subTimer_ >= 119) {
@@ -2683,6 +2819,14 @@ protected:
             if (s.age >= 140) {
                 stars_.erase(stars_.begin() + static_cast<long>(i));
             } else {
+                const WorldPos sp = world.GridToWorld(ClampI(4, 0, cols - 1), ClampI(s.row, 0, rows - 1));
+                TransientProjectileVisual vis{};
+                vis.spriteName = "spr_angelababy_star";
+                vis.frame = std::min(27, s.age / 5);
+                vis.x = sp.x;
+                vis.y = sp.y + 22.0f;
+                vis.gridRow = s.row;
+                SpriteAnimSystem::SubmitTransientProjectile(vis);
                 ++i;
             }
         }
@@ -2705,6 +2849,14 @@ protected:
                 }
                 targets_.erase(targets_.begin() + static_cast<long>(i));
             } else {
+                const WorldPos wp = world.GridToWorld(ClampI(w.col, 0, cols - 1), ClampI(w.row, 0, rows - 1));
+                TransientProjectileVisual vis{};
+                vis.spriteName = "spr_angelababy_target";
+                vis.frame = std::min(9, w.age / 3);
+                vis.x = wp.x;
+                vis.y = wp.y + 22.0f;
+                vis.gridRow = w.row;
+                SpriteAnimSystem::SubmitTransientProjectile(vis);
                 ++i;
             }
         }
@@ -2722,7 +2874,7 @@ protected:
                 const bool isWater = (cell != nullptr && cell->terrain == TerrainType::Water);
                 if (isWater) {
                     EnemyBase* mob = SpawnEnemyExact(world, "egg_tropical_fish_mouse", r,
-                                                     p.x, p.y + 20.0f);
+                                                     p.x, p.y);
                     if (mob != nullptr) {
                         mob->hp = 1320.0f;
                         mob->maxHp = 1320.0f;
@@ -2730,7 +2882,7 @@ protected:
                     }
                 } else {
                     EnemyBase* mob = SpawnEnemyExact(world, "machine_iron_pan_mouse", r,
-                                                     p.x, p.y + 20.0f);
+                                                     p.x, p.y);
                     if (mob != nullptr) {
                         mob->gridRow = r;
                     }
@@ -2740,6 +2892,14 @@ protected:
             if (s.age >= 109) {
                 summons_.erase(summons_.begin() + static_cast<long>(i));
             } else {
+                const WorldPos sp = world.GridToWorld(ClampI(s.col, 0, cols - 1), ClampI(s.row, 0, rows - 1));
+                TransientProjectileVisual vis{};
+                vis.spriteName = "spr_angelababy_summon";
+                vis.frame = std::min(21, s.age / 5);
+                vis.x = sp.x;
+                vis.y = sp.y + 22.0f;
+                vis.gridRow = s.row;
+                SpriteAnimSystem::SubmitTransientProjectile(vis);
                 ++i;
             }
         }
@@ -2865,6 +3025,8 @@ protected:
         bool follow = true;
     };
     struct Bullet1 {
+        uint32_t uid = 0u;
+        int age = 0;
         float x = 0.0f;
         float y = 0.0f;
         int row = 0;
@@ -3076,21 +3238,21 @@ protected:
                             const WorldPos lpos = world.GridToWorld(std::min(3, cols - 1), r);
                             const WorldPos rpos = world.GridToWorld(std::min(5, cols - 1), r);
                             EnemyBase* left = SpawnEnemyExact(world, "machine_iron_pan_mouse", r,
-                                                              lpos.x + 25.0f, lpos.y + 33.0f);
+                                                              lpos.x + 25.0f, lpos.y);
                             if (left != nullptr) {
                                 left->gridRow = r;
                             }
-                            SpawnRev(world, r, rpos.x - 25.0f, rpos.y + 33.0f);
+                            SpawnRev(world, r, rpos.x - 25.0f, rpos.y);
                         }
                     } else {
                         for (int r = 0; r < rows; r += 2) {
                             const WorldPos rpos = world.GridToWorld(std::min(2, cols - 1), r);
-                            SpawnRev(world, r, rpos.x - 25.0f, rpos.y + 33.0f);
+                            SpawnRev(world, r, rpos.x - 25.0f, rpos.y);
                         }
                         for (int r = 1; r < rows; r += 2) {
                             const WorldPos lpos = world.GridToWorld(std::min(5, cols - 1), r);
                             EnemyBase* left = SpawnEnemyExact(world, "machine_iron_pan_mouse", r,
-                                                              lpos.x + 25.0f, lpos.y + 33.0f);
+                                                              lpos.x + 25.0f, lpos.y);
                             if (left != nullptr) {
                                 left->gridRow = r;
                             }
@@ -3161,7 +3323,7 @@ protected:
                 if (std::fabs(b.x - c->x) <= 50.0f) {
                     EraseCellCardsByBoss(world, c->gridCol, c->gridRow);
                     BattleEventBus::Instance().EmitVfx("spr_mouse_train_1_bullet_effect",
-                                                       b.x, b.y, 1.6f, 22);
+                                                       b.x, b.y, 1.6f, 70);
                     BattleEventBus::Instance().EmitSfx("snd_bullet_explode", 0.8f);
                     hit = true;
                     break;
@@ -3170,6 +3332,16 @@ protected:
             if (hit || b.x < -200.0f) {
                 bullets_.erase(bullets_.begin() + static_cast<long>(i));
             } else {
+                if (b.uid == 0u) b.uid = SpriteAnimSystem::AllocTransientProjectileKey();
+                ++b.age;
+                TransientProjectileVisual vis{};
+                vis.trackKey = b.uid;
+                vis.spriteName = "spr_mouse_train_1_bullet";
+                vis.frame = (b.age / 5) % 4;
+                vis.x = b.x;
+                vis.y = b.y;
+                vis.gridRow = b.row;
+                SpriteAnimSystem::SubmitTransientProjectile(vis);
                 ++i;
             }
         }
@@ -3341,7 +3513,7 @@ public:
                 const int r = ClampI(gridRow, 0, rows - 1);
                 const WorldPos p = world.GridToWorld(c, r);
                 EnemyBase* soldier = SpawnEnemyExact(world, "soldier_mouse", r,
-                                                     p.x + 10.0f, p.y + 38.0f);
+                                                     p.x + 10.0f, p.y);
                 if (soldier != nullptr) {
                     soldier->gridRow = r;
                 }
@@ -3374,6 +3546,8 @@ public:
 
 protected:
     struct ShieldProj {
+        uint32_t uid = 0u;
+        int age = 0;
         float x = 0.0f;
         float y = 0.0f;
         int phase = 0;
@@ -3567,7 +3741,7 @@ protected:
                     EraseCellCardsByBoss(world, gc.col - 2, gc.row);
                     EraseCellCardsByBoss(world, gc.col - 1, gc.row);
                     BattleEventBus::Instance().EmitVfx("spr_captain_america_mouse_effect",
-                                                       x - 140.0f, y - 180.0f, 2.0f, 26);
+                                                       x - 140.0f, y - 180.0f, 2.0f, 20);
                     BattleEventBus::Instance().EmitSfx("snd_coke_bomb_explode", 0.9f);
                 }
                 if (t >= 3 * 335 - 1) {
@@ -3638,6 +3812,16 @@ protected:
             if (world.IsInsideGrid(gc.col, gc.row)) {
                 EraseCellCardsByBoss(world, gc.col, gc.row);
             }
+            if (s.uid == 0u) s.uid = SpriteAnimSystem::AllocTransientProjectileKey();
+            ++s.age;
+            TransientProjectileVisual vis{};
+            vis.trackKey = s.uid;
+            vis.spriteName = "spr_captain_america_mouse_shield";
+            vis.frame = (s.age / 5) % 18;
+            vis.x = s.x;
+            vis.y = s.y;
+            vis.gridRow = std::max(0, gc.row);
+            SpriteAnimSystem::SubmitTransientProjectile(vis);
             ++i;
         }
     }
@@ -3733,7 +3917,7 @@ public:
                 EraseCellCardsByBoss(world, cc.col, cc.row);
                 const WorldPos p = world.GridToWorld(cc.col, cc.row);
                 BattleEventBus::Instance().EmitVfx("spr_iron_man_mouse_laser",
-                                                   p.x, p.y - 30.0f, 1.8f, 26);
+                                                   p.x, p.y - 30.0f, 1.8f, 65);
                 BattleEventBus::Instance().EmitSfx("snd_bullet_explode", 0.8f);
                 ++jumpTimes_;
             }
@@ -3781,6 +3965,8 @@ public:
 
 protected:
     struct IronMissile {
+        uint32_t uid = 0u;
+        int age = 0;
         float x = 0.0f;
         float y = 0.0f;
         int col = 0;
@@ -3941,7 +4127,7 @@ protected:
                             EraseCellCardsByBoss(world, col6, r);
                             const WorldPos p = world.GridToWorld(col6, r);
                             BattleEventBus::Instance().EmitVfx("spr_iron_man_mouse_effect",
-                                                               p.x, p.y - 30.0f, 1.8f, 24);
+                                                               p.x, p.y - 30.0f, 1.8f, 30);
                             BattleEventBus::Instance().EmitSfx("snd_coke_bomb_explode", 0.8f);
                         }
                         ++jumpTimes_;
@@ -3958,7 +4144,7 @@ protected:
                             EraseCellCardsByBoss(world, col3, r);
                             const WorldPos p = world.GridToWorld(col3, r);
                             BattleEventBus::Instance().EmitVfx("spr_iron_man_mouse_effect",
-                                                               p.x, p.y - 30.0f, 1.8f, 24);
+                                                               p.x, p.y - 30.0f, 1.8f, 30);
                             BattleEventBus::Instance().EmitSfx("snd_coke_bomb_explode", 0.8f);
                         }
                         ++jumpTimes_;
@@ -4038,7 +4224,7 @@ protected:
                     for (const CellCoord& cc : targetCoords_) {
                         const WorldPos p = world.GridToWorld(cc.col, cc.row);
                         BattleEventBus::Instance().EmitVfx("spr_angelababy_target",
-                                                           p.x, p.y + 15.0f, 1.8f, 29);
+                                                           p.x, p.y + 15.0f, 1.8f, 50);
                     }
                 }
                 if (t >= 115 && t <= 190 && jumpTimes_ < 3 &&
@@ -4073,6 +4259,8 @@ protected:
     void StepBossProjectiles(BattleWorld& world) override {
         for (size_t i = 0; i < missiles_.size();) {
             IronMissile& m = missiles_[i];
+            if (m.uid == 0u) m.uid = SpriteAnimSystem::AllocTransientProjectileKey();
+            ++m.age;
             if (m.phase == 0) {
                 m.y -= 15.0f;
                 if (m.y <= -200.0f) {
@@ -4081,6 +4269,14 @@ protected:
                     m.y = tp.y - 1200.0f;
                     m.phase = 1;
                 }
+                TransientProjectileVisual vis{};
+                vis.trackKey = m.uid;
+                vis.spriteName = "spr_iron_man_mouse_bullet";
+                vis.frame = ((m.phase == 0) ? 0 : 4) + ((m.age / 5) % 4);
+                vis.x = m.x;
+                vis.y = m.y;
+                vis.gridRow = m.row;
+                SpriteAnimSystem::SubmitTransientProjectile(vis);
                 ++i;
             } else {
                 const WorldPos tp = world.GridToWorld(m.col, m.row);
@@ -4092,10 +4288,18 @@ protected:
                         }
                     }
                     BattleEventBus::Instance().EmitVfx("spr_iron_man_mouse_bullet_effect",
-                                                       tp.x, tp.y - 30.0f, 2.0f, 28);
+                                                       tp.x, tp.y - 8.0f, 2.0f, 45);
                     BattleEventBus::Instance().EmitSfx("snd_coke_bomb_explode", 0.9f);
                     missiles_.erase(missiles_.begin() + static_cast<long>(i));
                 } else {
+                    TransientProjectileVisual vis{};
+                    vis.trackKey = m.uid;
+                    vis.spriteName = "spr_iron_man_mouse_bullet";
+                    vis.frame = 4 + ((m.age / 5) % 4);
+                    vis.x = m.x;
+                    vis.y = m.y;
+                    vis.gridRow = m.row;
+                    SpriteAnimSystem::SubmitTransientProjectile(vis);
                     ++i;
                 }
             }
@@ -4200,6 +4404,8 @@ protected:
         int retreatFrames = 0;
     };
     struct Bullet2 {
+        uint32_t uid = 0u;
+        int age = 0;
         float x = 0.0f;
         float y = 0.0f;
         float vx = 0.0f;
@@ -4586,7 +4792,7 @@ protected:
                             const int col = 2 * i + 1;
                             const WorldPos p = world.GridToWorld(col, 0);
                             BattleEventBus::Instance().EmitVfx("spr_mouse_train_2_laser",
-                                                               p.x, p.y + 90.0f, 1.8f, 28);
+                                                               p.x, p.y + 90.0f, 1.8f, 170);
                         }
                     }
                 }
@@ -4598,7 +4804,7 @@ protected:
                             const int col = 2 * i + 1;
                             const WorldPos p = world.GridToWorld(col, rows - 2);
                             BattleEventBus::Instance().EmitVfx("spr_mouse_train_2_laser_target",
-                                                               p.x, p.y - 40.0f, 1.8f, 28);
+                                                               p.x, p.y - 40.0f, 1.8f, 35);
                         }
                     }
                 }
@@ -4647,7 +4853,7 @@ protected:
                             }
                             const WorldPos p = world.GridToWorld(col, row);
                             EnemyBase* left = SpawnEnemyExact(world, "machine_iron_pan_mouse", row,
-                                                              p.x - 25.0f, p.y + 38.0f);
+                                                              p.x - 25.0f, p.y);
                             if (left != nullptr) {
                                 left->gridRow = row;
                             }
@@ -4656,12 +4862,12 @@ protected:
                     if (rows > 2) {
                         const WorldPos p = world.GridToWorld(0, 2);
                         SpawnEnemyExact(world, "machine_iron_pan_mouse_rev", 2,
-                                        p.x + 25.0f, p.y + 38.0f);
+                                        p.x + 25.0f, p.y);
                     }
                     if (rows > 4) {
                         const WorldPos p = world.GridToWorld(0, 4);
                         SpawnEnemyExact(world, "machine_iron_pan_mouse_rev", 4,
-                                        p.x + 25.0f, p.y + 38.0f);
+                                        p.x + 25.0f, p.y);
                     }
                     if (!fogSpawned_) {
                         for (int r = 0; r < rows; ++r) {
@@ -4786,7 +4992,7 @@ protected:
                     continue;
                 }
                 BattleEventBus::Instance().EmitVfx("spr_mouse_train_1_bullet_effect",
-                                                   b.x, b.y - 35.0f, 1.6f, 22);
+                                                   b.x, b.y - 35.0f, 1.6f, 70);
                 BattleEventBus::Instance().EmitSfx("snd_bullet_explode", 0.8f);
                 if (c->cardId != "player" && !c->invincible) {
                     c->OnDamaged(world, 0.5f * c->maxHp);
@@ -4799,6 +5005,17 @@ protected:
             if (b.dead || out) {
                 bullets_.erase(bullets_.begin() + static_cast<long>(i));
             } else {
+                if (b.uid == 0u) b.uid = SpriteAnimSystem::AllocTransientProjectileKey();
+                ++b.age;
+                TransientProjectileVisual vis{};
+                vis.trackKey = b.uid;
+                vis.spriteName = "spr_mouse_train_2_bullet";
+                vis.frame = (b.age / 5) % 3;
+                vis.x = b.x;
+                vis.y = b.y;
+                vis.gridRow = std::max(0, b.row);
+                vis.rotationRad = std::atan2(b.vy, b.vx);
+                SpriteAnimSystem::SubmitTransientProjectile(vis);
                 ++i;
             }
         }

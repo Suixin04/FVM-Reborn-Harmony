@@ -14,6 +14,7 @@
 #include "game/rooms/TownPanelsUI.h"
 #include "game/systems/BattlePlayerSystem.h"
 #include "game/systems/ProgressionSystem.h"
+#include "game/systems/SpriteAnimSystem.h"
 
 #include <array>
 #include <cstdint>
@@ -63,6 +64,13 @@ public:
     bool IsHighFpsInterpEnabled() const;
     void SetHighFpsInterpChangedCallback(std::function<void(bool)> cb);
 
+    // GuiStack 3-tier UI motion & transition inspection accessors
+    int GetUiAnimLevel() const;
+    float GetRoomTransitionAlpha() const;
+    bool IsRoomTransitionActive() const { return roomTransMode_ != 0; }
+    float GetWorldMapModalAnimProgress() const { return worldMapAnimProgress_; }
+    float GetCampPortModalAnimProgress() const { return campPortAnimProgress_; }
+
     RoomId GetCurrentRoom() const { return room_; }
     const DataCatalog& GetCatalog() const { return catalog_; }
     const BattleWorld& GetBattleWorld() const { return battle_; }
@@ -80,12 +88,19 @@ public:
     // Stage 6B: 5 save slots, battle placement gate and menu state accessors.
     int GetActiveSaveSlot() const { return activeSaveSlot_; }
     void SwitchSaveSlot(int slot1to5);
+    void ResetActiveSaveSlot();
     std::string QuerySaveSlotSummary(int slot1to5) const;
     uint64_t GetPlayerTotalTimeFrames() const { return playerTotalTimeFrames_; }
     bool IsAwaitingInitialPlayerPlacement() const { return awaitingInitialPlayerPlacement_; }
     bool IsPauseMenuOpen() const { return pauseMenuOpen_; }
     bool IsTowerConfirmOpen() const { return towerConfirmOpen_; }
     bool IsReadyQuitConfirmOpen() const { return readyQuitConfirmOpen_; }
+    bool IsLevelGuideConfirmOpen() const { return readyGuideConfirmOpen_; }
+    int GetHeldSlotIndex() const { return heldSlotIdx_; }
+    bool IsHoldingShovel() const { return holdingShovel_; }
+    const std::vector<std::string>& GetSelectedDeckIds() const { return selectedDeckIds_; }
+    int GetBattleShakeTicks() const { return battleShakeTicks_; }
+    int GetScreenFlashTicks() const { return screenFlashTicks_; }
 
     // Programmatic navigation helpers (also used by headless integration tests)
     void EnterMenu();
@@ -99,8 +114,18 @@ public:
     void LaunchCustomLevel(const LevelConfig& customCfg, const std::string& customTitle);
     bool StartBattle(bool interactivePlayerPlacement = false);
     void UnlockAllSandbox();
-    void OpenWorldMapModal() { worldMapModalOpen_ = true; }
-    void CloseWorldMapModal() { worldMapModalOpen_ = false; }
+    void OpenWorldMapModal() {
+        worldMapModalOpen_ = true;
+        worldMapClosing_ = false;
+        worldMapAnimElapsed_ = 0.28f;
+        worldMapAnimProgress_ = 1.0f;
+    }
+    void CloseWorldMapModal() {
+        worldMapModalOpen_ = false;
+        worldMapClosing_ = false;
+        worldMapAnimElapsed_ = 0.0f;
+        worldMapAnimProgress_ = 1.0f;
+    }
 
     // Stage 3: PC save import/export bridge & battle protagonist system
     void SetSavePickerRequestCallback(std::function<void(const std::string&)> cb);
@@ -127,7 +152,7 @@ private:
     struct FlyingCardAnim {
         std::string cardId;
         int shape = 0;
-        int star = 3;
+        int star = 0;
         int cost = 50;
         float startX = 0.0f;
         float startY = 0.0f;
@@ -144,7 +169,7 @@ private:
         float startY = 0.0f;
         int value = 25;
         int age = 0;
-        int duration = 22;
+        int duration = 30;
     };
 
     struct FloatingLabel {
@@ -173,9 +198,18 @@ private:
     void PersistSave();
     void SyncSettingsFromSave();
     void ApplyConfigChanged(int difficulty, bool showPerfHud, bool pauseDim);
+    std::string GlobalConfigPath() const;
+    std::string SlotSaveFilePath(int slot1to5) const;
+    void MigrateLegacySlotFilesIfNeeded() const;
     int ReadActiveSlotMarker() const;
     void WriteActiveSlotMarker() const;
     void RefreshSaveSlotSummaries();
+    void StartRoomTransition(std::function<void()> onBlackAction);
+    void StepRoomTransition();
+    void OpenWorldMapModalAnimated();
+    void RequestCloseWorldMapModal();
+    void OpenCampPortModalAnimated();
+    void RequestCloseCampPortModal();
     void RebuildAvailableCardPool();
     void LoadCurrentMapNodes();
     void RefreshTowerSelectionPreview();
@@ -186,6 +220,8 @@ private:
     void RefreshTaskTipMode();
     void SnapshotBattleInterpolation();
     void ClearBattleInterpolation();
+    void StopReadyPoolScrollMomentum();
+    bool IsChapterAccessible(const std::string& mapId) const;
     void StartCampPortRoute(const std::string& mapId);
     void TryShowIslandNotice();
     bool TickIslandNotice(const InputState& input);
@@ -243,18 +279,28 @@ private:
         bool affordable = true,
         int cooldownRemaining = 0,
         int maxCooldown = 0,
-        int hotkeyNumber = -1,
-        int overrideCost = -1
+        const std::string& hotkeyLabel = "",
+        int overrideCost = -1,
+        const std::string& iconOverrideCardId = "",
+        int iconOverrideShape = -1
     );
     void DrawTooltipBox(float anchorX, float anchorY, const std::string& title,
                         const std::string& body, float depth);
 
     bool TryExecutePlantOrShovel(int col, int row);
+    std::string DescribeCardPlacementFailure(int col, int row) const;
     void HarvestFlamesWithVfx(bool collectAll, float nearX, float nearY, float radius);
     void UpdateFlameAutoCollect(const InputState& input);
     void HandleBattleSettlementIfNeeded();
     void UpdateBattleMusic();
+    void SyncBattleBgmPauseState();
     void ExitBattleToOrigin();
+    void ReturnToReadyRoomFromDefeat();
+    int32_t GetShovelHotkeyCode() const;
+    int32_t GetSlotHotkeyCode(int slotIdx0to20) const;
+    std::string GetSlotHotkeyLabel(int slotIdx0to20) const;
+    int MatchPressedSlotHotkey(int32_t pressedKeyCode, int maxSlots) const;
+    bool MatchesHotkeyCode(int32_t pressedKeyCode, int32_t boundKeyCode) const;
     float BattleSlotX(int slotIndex) const;
     float BattleSlotY(int slotIndex) const;
     void GetBattleShovelAnchor(int slotCount, float& outX, float& outY) const;
@@ -331,7 +377,10 @@ private:
     bool enemyPreviewModalOpen_ = false;
     int readyPreviewPage_ = 0;
     bool readyQuitConfirmOpen_ = false;
+    bool readyGuideConfirmOpen_ = false;
+    std::string readyGuideConfirmBody_;
     bool towerConfirmOpen_ = false;
+    int quitConfirmClickLockTicks_ = 0;
     int battleStartAnimTicks_ = 0;
     std::vector<FlyingCardAnim> flyingCards_;
 
@@ -353,6 +402,10 @@ private:
     bool pointerStartedOnSlot_ = false;
     int flameWarningTicks_ = 0;
     int flamePopTicks_ = 0;
+    int battleShakeTicks_ = 0;
+    int screenFlashTicks_ = 0;
+    int screenFlashMaxTicks_ = 20;
+    uint32_t screenFlashRgb_ = 0xFFFFFF00u;
     int speedMultiplier_ = 1; // 1 or 2
     bool autoCollectFlame_ = true;
     bool pauseMenuOpen_ = false;
@@ -364,8 +417,10 @@ private:
     int settlementStage_ = 0; // 0=win/lose banner, 1=victory detail
     bool lastVictoryFirstClear_ = false;
     std::unordered_map<EntityId, int> flameAgeFrames_;
+    std::unordered_map<EntityId, std::pair<float, float>> prevCardPos_;
     std::unordered_map<EntityId, std::pair<float, float>> prevEnemyPos_;
     std::unordered_map<EntityId, std::pair<float, float>> prevBulletPos_;
+    std::unordered_map<uint32_t, std::pair<float, float>> prevTransientProjPos_;
     std::unordered_map<EntityId, std::pair<float, float>> prevFlamePos_;
     std::unordered_map<int, std::pair<float, float>> prevGuardPos_;
     float renderAlpha_ = 1.0f;
@@ -375,11 +430,37 @@ private:
     int statusBannerTimer_ = 0;
 
     std::vector<ActiveVfx> activeVfx_;
+    std::vector<DyingEnemyVisual> dyingEnemies_;
+    std::vector<ArmorDropVisual> armorDrops_;
     std::vector<FlyingFlameOrb> flyingFlames_;
     std::vector<FloatingLabel> floatingLabels_;
     std::vector<int> prevSlotCooldowns_;
     std::vector<int> slotReadyFlashTicks_;
     InputState lastInput_{};
+
+    // GuiStack room black transition (0=idle, 1=fadeOut 0.22s, 2=fadeIn 0.30s) & modal animations
+    int roomTransMode_ = 0;
+    float roomTransElapsed_ = 0.0f;
+    bool inRoomTransCallback_ = false;
+    std::function<void()> roomTransAction_;
+    bool worldMapClosing_ = false;
+    float worldMapAnimElapsed_ = 0.0f;
+    float worldMapAnimProgress_ = 1.0f;
+    bool campPortClosing_ = false;
+    float campPortAnimElapsed_ = 0.0f;
+    float campPortAnimProgress_ = 1.0f;
+
+    // Upstream obj_huge_wave_text banner & delayed level guide tip state
+    bool hugeWaveBannerActive_ = false;
+    bool hugeWaveBannerElite_ = false;
+    int hugeWaveBannerTimer_ = 0;
+    float hugeWaveBannerScale_ = 0.2f;
+    float hugeWaveBannerAlpha_ = 0.0f;
+    std::string pendingBattleGuideTip_;
+    int battleGuideTipDelayTicks_ = 0;
+    bool battleBgmSilencedForPause_ = false;
+    int lastProgressWave_ = 0;
+    int waveProgressTicks_ = 0;
 };
 
 } // namespace fvm
